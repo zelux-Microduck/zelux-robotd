@@ -1,0 +1,8 @@
+   Compiling duck-ipc-proto v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/duck-ipc-proto)
+   Compiling robotd-params v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/robotd-params)
+   Compiling duck-control v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/duck-control)
+   Compiling odometry v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/odometry)
+   Compiling pad-imu v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/pad-imu)
+   Compiling robotctl v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/robotctl)
+   Compiling robotd v0.15.0 (/home/qing/servo-v38-20261122.4ZZcF5/source/robotd)
+    Finished `release` profile [optimized] target(s) in 26.02s

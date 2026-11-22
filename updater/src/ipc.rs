@@ -778,6 +778,9 @@ impl Server {
             // socket, so name that rather than reporting a generic failure.
             Call::RobotSafeToRestart
             | Call::RobotHealth
+            | Call::RobotConfigureImu(_)
+            | Call::RobotRestartImu(_)
+            | Call::RobotServoSession(_)
             | Call::RobotModelApi
             | Call::RobotRemoteSessionActive
             | Call::RobotMove(_)

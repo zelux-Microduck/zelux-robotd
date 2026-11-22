@@ -1,0 +1,55 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+  File "<string>", line 21, in <module>
+KeyError: 'result'
+hello {"jsonrpc": "2.0", "id": 1, "result": {"api_version": 37, "daemon_version": "0.15.0", "revision": null}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}
+robot.servoSession {"jsonrpc": "2.0", "id": 1, "error": {"code": 1, "message": "servo maintenance requires a homed, upright and stationary robot"}}

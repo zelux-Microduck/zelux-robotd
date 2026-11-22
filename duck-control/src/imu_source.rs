@@ -6,7 +6,9 @@
 //! those transports.
 
 use crate::imu::ImuData;
-use crate::io::{ImuStale, IoError, JointTargets, Result, RobotIo, Sensors, SlowSensors};
+#[cfg(unix)]
+use crate::io::IoError;
+use crate::io::{ImuStale, JointTargets, Result, RobotIo, Sensors, SlowSensors};
 #[cfg(unix)]
 use serde::Deserialize;
 #[cfg(unix)]
@@ -413,6 +415,13 @@ impl<B: RobotIo, S: ImuSource> RobotIo for SplitImuIo<B, S> {
         self.bus.slow_sensors()
     }
 
+    fn servo_maintenance(
+        &mut self,
+        command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>> {
+        self.bus.servo_maintenance(command)
+    }
+
     fn imu_stale(&self) -> ImuStale {
         self.last_imu.stale
     }
@@ -426,6 +435,7 @@ impl<B: RobotIo, S: ImuSource> RobotIo for SplitImuIo<B, S> {
 mod tests {
     use super::*;
     use crate::io::FakeIo;
+    use crate::io::IoError;
 
     #[test]
     fn imu_dxl_passthrough_keeps_model_identity_and_not_ready_state() {

@@ -593,7 +593,11 @@ pub fn set_imu_mount_correction(
         return Err("IMU configuration changed; refresh before saving calibration".into());
     }
     if params.bus.imu.source != crate::ImuSourceKind::ImuDxl
-        || !params.bus.imu.model.is_some_and(crate::ImuModel::calibration_supported)
+        || !params
+            .bus
+            .imu
+            .model
+            .is_some_and(crate::ImuModel::calibration_supported)
     {
         return Err("guided mounting calibration is not supported for this IMU model".into());
     }

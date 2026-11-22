@@ -22,14 +22,15 @@ mod chorale;
 mod control;
 mod intents;
 mod params;
+mod servo_maintenance;
 mod soc;
 mod sound;
 mod theremin;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -524,6 +525,39 @@ fn drop_unloadable_overrides_with(
     }
 }
 
+const SERVO_SESSION_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Debug)]
+struct ServoLease {
+    id: String,
+    peer: String,
+    last_seen: Instant,
+}
+
+/// A maintenance lease cannot outlive the IPC connection that owns it. The finite TTL remains a
+/// fallback for a wedged task/process, while ordinary EOF/write errors return control immediately.
+struct ServoConnectionGuard {
+    state: Arc<RobotState>,
+    peer: String,
+}
+
+impl Drop for ServoConnectionGuard {
+    fn drop(&mut self) {
+        let Ok(mut lease) = self.state.servo_session.lock() else {
+            return;
+        };
+        if lease
+            .as_ref()
+            .is_some_and(|active| active.peer == self.peer)
+        {
+            *lease = None;
+            self.state
+                .servo_session_active
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
 struct RobotState {
     /// Epoch for every timestamp below. `Instant` so the clock cannot go backwards.
     started: Instant,
@@ -533,6 +567,8 @@ struct RobotState {
     missed: AtomicU64,
     /// Microseconds since `started` at the last completed tick.
     last_tick_us: AtomicU64,
+    /// Timestamp (+1) of the last successful servo sample; zero means never sampled.
+    last_servo_sample_us: AtomicU64,
     /// Achieved rate over the last window, as `f64::to_bits`. Zero until the first window
     /// closes, which is why the stall check carries the first second.
     achieved_hz: AtomicU64,
@@ -564,6 +600,13 @@ struct RobotState {
     imu_stale_run: AtomicU64,
     imu_ready: AtomicBool,
     shutdown: AtomicBool,
+    /// Bounded request hand-off; only the control thread consumes bus operations.
+    servo_maintenance: servo_maintenance::ServoMaintenanceQueue,
+    /// Active lease suppresses normal control writes until the owner explicitly ends it.
+    servo_session: Mutex<Option<ServoLease>>,
+    servo_session_active: AtomicBool,
+    /// Active servo protocol, for the typed Studio-session capability response.
+    servo_bus_protocol: String,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
     state_tx: tokio::sync::broadcast::Sender<proto::RobotState>,
     /// What `btd` should be advertising, published when it changes.
@@ -730,6 +773,7 @@ impl RobotState {
             ticks: AtomicU64::new(0),
             missed: AtomicU64::new(0),
             last_tick_us: AtomicU64::new(0),
+            last_servo_sample_us: AtomicU64::new(0),
             achieved_hz: AtomicU64::new(0),
             consecutive_errors: AtomicU32::new(0),
             startup_bus_failures: AtomicU32::new(0),
@@ -742,6 +786,13 @@ impl RobotState {
             imu_stale_run: AtomicU64::new(0),
             imu_ready: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            servo_maintenance: servo_maintenance::ServoMaintenanceQueue::new(),
+            servo_session: Mutex::new(None),
+            servo_session_active: AtomicBool::new(false),
+            servo_bus_protocol: match params.bus.protocol {
+                params::BusProtocol::Dynamixel2 => "dynamixel2".to_owned(),
+                params::BusProtocol::FeetechSts => "feetech-sts".to_owned(),
+            },
             state_tx: tokio::sync::broadcast::Sender::new(STATE_BUFFER),
             chorale_tx: tokio::sync::broadcast::Sender::new(8),
             policy_error: ArcSwapOption::empty(),
@@ -942,6 +993,12 @@ impl RobotState {
             return proto::SafeToRestartResult {
                 safe: false,
                 reason: Some("forced busy by --busy".into()),
+            };
+        }
+        if self.servo_session_active.load(Ordering::Acquire) {
+            return proto::SafeToRestartResult {
+                safe: false,
+                reason: Some("a Studio servo-maintenance session is active".into()),
             };
         }
         // Restarting motor control mid-stride is how a robot falls over
@@ -2018,6 +2075,7 @@ async fn control_loop<T: RobotIo>(
     let mut shutdown_sit: Option<Instant> = None;
     let mut powered_off = false;
     let mut warned_imu_warming = false;
+    let mut maintenance_was_active = false;
 
     // Limp-fall (`[safety] limp_fall`): the predictor that sees a fall start, and where the
     // sequence it drives has got to. Built whether or not the mode is on — it costs a
@@ -2137,6 +2195,10 @@ async fn control_loop<T: RobotIo>(
         let fresh = match safety.read() {
             Ok(sensors) => {
                 state.consecutive_errors.store(0, Ordering::Relaxed);
+                state.last_servo_sample_us.store(
+                    state.started.elapsed().as_micros() as u64 + 1,
+                    Ordering::Release,
+                );
                 sensors_read_ns = read_at;
                 Some(sensors)
             }
@@ -2174,7 +2236,30 @@ async fn control_loop<T: RobotIo>(
         // safety only observes fresh samples, so a repeat cannot feed the fall debounce, and
         // `known_positions` only advances on fresh ones, so a coasted tick cannot pretend to
         // know where the joints have moved to.
+        let maintenance_at_tick_start = state.servo_session_active.load(Ordering::Acquire);
         let sensors = coast.sample(fresh);
+
+        // Drain one-shot robot actions while Studio owns the bus, but do not let queued power,
+        // reboot, shutdown, mode or policy requests take effect behind the maintenance UI.
+        if maintenance_at_tick_start {
+            let _ = intents.take_power_request();
+            let _ = intents.take_reboot_motors();
+            let _ = intents.take_skills();
+            let _ = intents.take_sounds();
+            let _ = intents.take_theremin_request();
+            let _ = intents.take_chorale_request();
+            let _ = intents.take_chorale_heard();
+            let _ = intents.take_mode_switch();
+            let _ = intents.take_policy_change();
+            let _ = intents.take_shutdown();
+            intents.set_twist([0.0; 3]);
+            intents.set_head([0.0; 4]);
+            intents.set_pose(intents::PoseIntent {
+                body: [0.0; 3],
+                active: false,
+            });
+            intents.set_mouth(0.0);
+        }
 
         if let Some(fresh) = fresh.as_ref() {
             safety.observe(fresh, period);
@@ -2328,6 +2413,30 @@ async fn control_loop<T: RobotIo>(
                 }
                 _ => tracing::info!("skill request ignored: the policy is not driving"),
             }
+        }
+
+        // A Studio maintenance lease owns all actuator intent while it is active. Drain
+        // one-shots even if they were queued just before the lease began; force continuous
+        // levels to neutral so a stale head/mouth command cannot reappear after release.
+        let maintenance_before_intents = state.servo_session_active.load(Ordering::Acquire);
+        if maintenance_before_intents {
+            let _ = intents.take_skills();
+            let _ = intents.take_sounds();
+            let _ = intents.take_theremin_request();
+            let _ = intents.take_chorale_request();
+            let _ = intents.take_chorale_heard();
+            let _ = intents.take_shutdown();
+            let _ = intents.take_mode_switch();
+            let _ = intents.take_policy_change();
+            intents.set_twist([0.0; 3]);
+            intents.set_head([0.0; 4]);
+            intents.set_pose(intents::PoseIntent {
+                body: [0.0; 3],
+                active: false,
+            });
+            intents.set_mouth(0.0);
+            intents.request_theremin(false);
+            intents.request_chorale(false, None);
         }
 
         // Sounds: the wheee hold as a level, then the one-shot tags queued by clients. In
@@ -3058,7 +3167,7 @@ async fn control_loop<T: RobotIo>(
         // mouth opening. Before the mouth is written, because while an instrument is up it
         // *is* what the mouth is doing — the intent from a client is not competing with it.
         let mut theremin_state = None;
-        if let Some(instrument) = theremin.as_mut() {
+        if !maintenance_before_intents && let Some(instrument) = theremin.as_mut() {
             // Whether an instrument could be picked up right now, for the IPC side to
             // refuse on. Republished every tick because the sensor can go away under a
             // running daemon.
@@ -3123,7 +3232,7 @@ async fn control_loop<T: RobotIo>(
         // The chorale: where in the piece the ensemble is, and this duck's line of it. Before the
         // mouth, like the theremin, because while a duck is singing its beak is doing that.
         let mut chorale_state = None;
-        if let Some(ensemble) = chorale.as_mut() {
+        if !maintenance_before_intents && let Some(ensemble) = chorale.as_mut() {
             if let Some((active, piece_pin)) = intents.take_chorale_request() {
                 ensemble.set_active(active, tick_start, piece_pin);
             }
@@ -3235,9 +3344,76 @@ async fn control_loop<T: RobotIo>(
                 duck_control::model::mouth_target(snapshot.mouth);
         }
 
-        match safety.apply(targets, hold, gain) {
-            Ok(applied) => limits.extend(applied.limits),
-            Err(e) => tracing::warn!(error = %e, "bus write failed"),
+        // Studio maintenance is executed only by the bus-owning control loop.
+        if let Some(request) = state.servo_maintenance.try_next() {
+            if fresh.is_none() || !state.servo_session_active.load(Ordering::Acquire) {
+                request.complete(Err(
+                    "servo feedback unavailable or maintenance session ended".into(),
+                ));
+            } else if request.expired() {
+                request.complete(Err(
+                    "servo maintenance request expired before execution".into()
+                ));
+            } else {
+                let result = safety
+                    .servo_maintenance(&request.command)
+                    .map_err(|e| e.to_string());
+                request.complete(result);
+            }
+        }
+        let lease_expired = state
+            .servo_session
+            .lock()
+            .map(|mut lease| {
+                if lease
+                    .as_ref()
+                    .is_some_and(|active| active.last_seen.elapsed() >= SERVO_SESSION_TTL)
+                {
+                    *lease = None;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if lease_expired {
+            state.servo_session_active.store(false, Ordering::Release);
+            tracing::warn!(
+                "servo maintenance lease expired; normal control will resume from a fresh sample"
+            );
+        }
+        let maintenance_active = state.servo_session_active.load(Ordering::Acquire);
+        if maintenance_active {
+            if let Some(instrument) = theremin.as_mut() {
+                instrument.set_active(false);
+            }
+            if let Some(ensemble) = chorale.as_mut() {
+                ensemble.set_active(false, tick_start, None);
+            }
+            if let Some(voice) = voice.as_mut() {
+                voice.theremin_stop();
+                voice.sing_stop();
+            }
+            if let Some(controller) = controller.as_mut() {
+                controller.reset();
+            }
+            chorale_mouth = 0.0;
+            chorale_head = [0.0; 4];
+            maintenance_was_active = true;
+        } else {
+            if maintenance_was_active && let Some(sensors) = fresh.as_ref() {
+                hold = sensors.positions;
+                targets = hold;
+                let _ = coast.sample(Some(*sensors));
+                stopped_driving_at = Some(tick_start);
+                maintenance_was_active = false;
+            }
+            if !maintenance_was_active {
+                match safety.apply(targets, hold, gain) {
+                    Ok(applied) => limits.extend(applied.limits),
+                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
+                }
+            }
         }
 
         // Only assemble a frame when somebody is subscribed. On a robot nobody usually is,
@@ -3601,6 +3777,15 @@ async fn handle(
     intents: Arc<Intents>,
     stream: UnixStream,
 ) -> std::io::Result<()> {
+    let peer_uid = stream.peer_cred()?.uid();
+    let connection_id = format!(
+        "{peer_uid}:{}",
+        new_servo_session_id().map_err(std::io::Error::other)?
+    );
+    let _servo_connection_guard = ServoConnectionGuard {
+        state: Arc::clone(&state),
+        peer: connection_id.clone(),
+    };
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
 
@@ -3728,6 +3913,22 @@ async fn handle(
         // useful to say about a velocity that is superseded 20 ms later.
         let Some(id) = request.id.clone() else {
             if let Ok(call) = call {
+                if matches!(
+                    call,
+                    proto::Call::RobotDo(_)
+                        | proto::Call::RobotSound(_)
+                        | proto::Call::ChoraleHeard(_)
+                        | proto::Call::RobotMove(_)
+                        | proto::Call::RobotHead(_)
+                        | proto::Call::RobotPose(_)
+                        | proto::Call::RobotMouth(_)
+                        | proto::Call::RobotTheremin(_)
+                        | proto::Call::RobotChorale(_)
+                        | proto::Call::RobotShutdown
+                ) && state.servo_session_active.load(Ordering::Acquire)
+                {
+                    continue;
+                }
                 apply_intent(&state, &intents, &call);
             }
             continue;
@@ -3751,7 +3952,7 @@ async fn handle(
         }
 
         let response = match call {
-            Ok(call) => dispatch(&state, &intents, id, &call),
+            Ok(call) => dispatch_with_peer(&state, &intents, id, &call, Some(&connection_id)),
             Err(e) => proto::Response::err(Some(id), e),
         };
         write_line(&mut write_half, &response).await?;
@@ -3766,6 +3967,21 @@ async fn handle(
 /// client that sends `robot.move` with an `id` is not silently ignored — the spec permits
 /// either, and refusing one because of a framing choice would be a surprise.
 fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bool {
+    // Notifications have no dispatch response path, so enforce lease arbitration here too.
+    if state.servo_session_active.load(Ordering::Acquire)
+        && matches!(
+            call,
+            proto::Call::RobotMove(_)
+                | proto::Call::RobotHead(_)
+                | proto::Call::RobotPose(_)
+                | proto::Call::RobotMouth(_)
+                | proto::Call::RobotLook(_)
+                | proto::Call::RobotDo(_)
+                | proto::Call::RobotSound(_)
+        )
+    {
+        return false;
+    }
     match call {
         proto::Call::RobotMove(p) => {
             intents.set_twist([p.vx, p.vy, p.vyaw]);
@@ -4514,12 +4730,241 @@ mod imu_config_tests {
     }
 }
 
+fn dispatch_servo_session(
+    state: &RobotState,
+    intents: &Intents,
+    id: proto::Id,
+    params: &proto::ServoSessionParams,
+    peer: Option<&str>,
+) -> proto::Response {
+    use proto::ServoSessionParams as Action;
+    let Some(peer) = peer else {
+        return proto::Response::err(
+            Some(id),
+            proto::Error::new(
+                proto::code::PERMISSION_DENIED,
+                "servo maintenance requires an identified local IPC connection",
+            ),
+        );
+    };
+    let result = match params {
+        Action::Status => Ok(proto::ServoSessionResult {
+            active: state.servo_session_active.load(Ordering::Acquire),
+            bus_protocol: Some(state.servo_bus_protocol.clone()),
+            ..Default::default()
+        }),
+        Action::Begin { supported } => {
+            let sample = state.last_servo_sample_us.load(Ordering::Acquire);
+            let stale = sample == 0
+                || (state.started.elapsed().as_micros() as u64 + 1).saturating_sub(sample)
+                    > 250_000;
+            let reason = if state.shutdown.load(Ordering::Acquire) {
+                Some("机器人正在关机，不能开始舵机维护")
+            } else if state.moving.load(Ordering::Acquire) {
+                Some("机器人正在运动或归位，请等待动作结束再开始舵机维护")
+            } else if stale {
+                Some("舵机反馈未就绪或超过 250ms 未更新，请检查总线与 robotd 控制环")
+            } else if (!state.homed.load(Ordering::Acquire) || state.fallen.load(Ordering::Acquire))
+                && !supported
+            {
+                Some(
+                    "机器人尚未归位或姿态不适合站立维护，请先固定支撑机体并确认维护；不会自动归位或改变扭矩",
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(proto::code::BUSY, reason),
+                );
+            }
+            match state.servo_session.lock() {
+                Ok(mut slot) => {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|lease| lease.last_seen.elapsed() >= SERVO_SESSION_TTL)
+                    {
+                        *slot = None;
+                        state.servo_session_active.store(false, Ordering::Release);
+                    }
+                    if let Some(lease) = slot.as_mut() {
+                        if lease.peer != peer {
+                            return proto::Response::err(
+                                Some(id),
+                                proto::Error::new(
+                                    proto::code::BUSY,
+                                    "another local connection owns the servo session",
+                                ),
+                            );
+                        }
+                        lease.last_seen = Instant::now();
+                        return proto::Response::ok(
+                            Some(id),
+                            &proto::ServoSessionResult {
+                                active: true,
+                                session_id: Some(lease.id.clone()),
+                                bus_protocol: Some(state.servo_bus_protocol.clone()),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    match new_servo_session_id() {
+                        Ok(session_id) => {
+                            *slot = Some(ServoLease {
+                                id: session_id.clone(),
+                                peer: peer.to_owned(),
+                                last_seen: Instant::now(),
+                            });
+                            // A maintenance session is hold-only, never a paused gait.
+                            // A fresh operator enable is required after release.
+                            intents.stop();
+                            intents.set_enabled(false);
+                            state.servo_session_active.store(true, Ordering::Release);
+                            Ok(proto::ServoSessionResult {
+                                active: true,
+                                session_id: Some(session_id),
+                                bus_protocol: Some(state.servo_bus_protocol.clone()),
+                                ..Default::default()
+                            })
+                        }
+                        Err(error) => Err((proto::code::INTERNAL_ERROR, error)),
+                    }
+                }
+                Err(_) => Err((
+                    proto::code::INTERNAL_ERROR,
+                    "servo session lock is poisoned".into(),
+                )),
+            }
+        }
+        Action::End { session_id } => match state.servo_session.lock() {
+            Ok(mut slot)
+                if slot
+                    .as_ref()
+                    .is_some_and(|lease| lease.id == *session_id && lease.peer == peer) =>
+            {
+                *slot = None;
+                state.servo_session_active.store(false, Ordering::Release);
+                Ok(proto::ServoSessionResult::default())
+            }
+            Ok(slot) if slot.is_none() => Ok(proto::ServoSessionResult::default()),
+            Ok(_) => Err((
+                proto::code::PERMISSION_DENIED,
+                "servo session ID is invalid, expired, or owned by another connection".into(),
+            )),
+            Err(_) => Err((
+                proto::code::INTERNAL_ERROR,
+                "servo session lock is poisoned".into(),
+            )),
+        },
+        Action::Command {
+            session_id,
+            command,
+        } => {
+            let authorized = state
+                .servo_session
+                .lock()
+                .map(|mut slot| {
+                    if let Some(lease) = slot.as_mut()
+                        && lease.id == *session_id
+                        && lease.peer == peer
+                        && lease.last_seen.elapsed() < SERVO_SESSION_TTL
+                    {
+                        lease.last_seen = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !authorized || !state.servo_session_active.load(Ordering::Acquire) {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(
+                        proto::code::PERMISSION_DENIED,
+                        "servo session ID is invalid, expired, or owned by another connection",
+                    ),
+                );
+            }
+            match state.servo_maintenance.enqueue(command.clone()) {
+                Ok(reply) => match servo_maintenance::ServoMaintenanceQueue::wait(
+                    reply,
+                    servo_maintenance::DEFAULT_REPLY_TIMEOUT,
+                ) {
+                    Ok(data) => Ok(proto::ServoSessionResult {
+                        active: true,
+                        session_id: Some(session_id.clone()),
+                        data: Some(data),
+                        ..Default::default()
+                    }),
+                    Err(error) => Err((proto::code::BUSY, error.to_string())),
+                },
+                Err(error) => Err((proto::code::BUSY, error.to_string())),
+            }
+        }
+    };
+    match result {
+        Ok(result) => proto::Response::ok(Some(id), &result),
+        Err((code, reason)) => proto::Response::err(Some(id), proto::Error::new(code, reason)),
+    }
+}
+
+fn new_servo_session_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("cannot create secure servo session ID: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
 fn dispatch(
     state: &RobotState,
     intents: &Intents,
     id: proto::Id,
     call: &proto::Call,
 ) -> proto::Response {
+    dispatch_with_peer(state, intents, id, call, None)
+}
+
+fn dispatch_with_peer(
+    state: &RobotState,
+    intents: &Intents,
+    id: proto::Id,
+    call: &proto::Call,
+    peer: Option<&str>,
+) -> proto::Response {
+    if state.servo_session_active.load(Ordering::Relaxed)
+        && matches!(
+            call,
+            proto::Call::RobotMove(_)
+                | proto::Call::RobotHead(_)
+                | proto::Call::RobotPose(_)
+                | proto::Call::RobotMouth(_)
+                | proto::Call::RobotLook(_)
+                | proto::Call::RobotStop
+                | proto::Call::RobotSound(_)
+                | proto::Call::RobotTheremin(_)
+                | proto::Call::RobotChorale(_)
+                | proto::Call::RobotSetMode(_)
+                | proto::Call::RobotLoadPolicy(_)
+                | proto::Call::RobotRestartImu(_)
+                | proto::Call::RobotShutdown
+                | proto::Call::RobotEnable(_)
+                | proto::Call::RobotInit
+                | proto::Call::RobotRelax
+                | proto::Call::RobotRebootMotors(_)
+                | proto::Call::RobotDo(_)
+        )
+    {
+        return proto::Response::err(
+            Some(id),
+            proto::Error::new(
+                proto::code::BUSY,
+                "robot control is leased to a Studio servo-maintenance session",
+            ),
+        );
+    }
+
     match call {
         proto::Call::RobotMove(_)
         | proto::Call::RobotHead(_)
@@ -4914,6 +5359,9 @@ fn dispatch(
         }
 
         proto::Call::RobotHealth => proto::Response::ok(Some(id), &state.health()),
+        proto::Call::RobotServoSession(params) => {
+            dispatch_servo_session(state, intents, id, params, peer)
+        }
         proto::Call::RobotConfigureImu(params) => {
             let result = configure_imu_request(params, state);
             proto::Response::ok(Some(id), &result)
@@ -5150,11 +5598,196 @@ mod mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     fn fake_params() -> Params {
         let mut params = Params::default();
         params.bus.imu.source = params::ImuSourceKind::Embedded;
         params
+    }
+
+    #[test]
+    fn servo_maintenance_lease_is_connection_bound_and_same_owner_is_idempotent() {
+        let (_dir, state) = state_over("");
+        state.homed.store(true, Ordering::Relaxed);
+        state.last_servo_sample_us.store(
+            state.started.elapsed().as_micros() as u64 + 1,
+            Ordering::Release,
+        );
+        let intents = Intents::new();
+        let id = || proto::Id::Number(1);
+        let begin =
+            proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
+        let first =
+            dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:agent-connection"));
+        let first: proto::ServoSessionResult = first.result_as().unwrap();
+        let token = first.session_id.unwrap();
+        assert_eq!(first.bus_protocol.as_deref(), Some("dynamixel2"));
+        assert!(
+            !intents.enabled(),
+            "maintenance must not preserve an active gait"
+        );
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        let again =
+            dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:agent-connection"));
+        let again: proto::ServoSessionResult = again.result_as().unwrap();
+        assert_eq!(again.session_id.as_deref(), Some(token.as_str()));
+        let blocked = dispatch_with_peer(
+            &state,
+            &intents,
+            id(),
+            &proto::Call::RobotLook(proto::LookParams {
+                x: 0.2,
+                y: 0.0,
+                z: 0.3,
+                neck_pitch: 0.0,
+            }),
+            Some("uid:agent-connection"),
+        );
+        assert_eq!(blocked.error.unwrap().code, proto::code::BUSY);
+        let blocked_stop = dispatch_with_peer(
+            &state,
+            &intents,
+            id(),
+            &proto::Call::RobotRelax,
+            Some("uid:agent-connection"),
+        );
+        assert_eq!(blocked_stop.error.unwrap().code, proto::code::BUSY);
+        let blocked_restart = dispatch_with_peer(
+            &state,
+            &intents,
+            id(),
+            &proto::Call::RobotRestartImu(proto::ImuRestartParams {
+                expected: "test".into(),
+                confirmed: true,
+            }),
+            Some("uid:agent-connection"),
+        );
+        assert_eq!(blocked_restart.error.unwrap().code, proto::code::BUSY);
+
+        let end = proto::Call::RobotServoSession(proto::ServoSessionParams::End {
+            session_id: token.clone(),
+        });
+        let refused =
+            dispatch_with_peer(&state, &intents, id(), &end, Some("uid:other-connection"));
+        assert_eq!(refused.error.unwrap().code, proto::code::PERMISSION_DENIED);
+        assert!(state.servo_session_active.load(Ordering::Acquire));
+        let accepted =
+            dispatch_with_peer(&state, &intents, id(), &end, Some("uid:agent-connection"));
+        assert!(accepted.error.is_none());
+        assert!(!state.servo_session_active.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn expired_servo_maintenance_lease_can_be_reclaimed_by_a_new_connection() {
+        let (_dir, state) = state_over("");
+        state.homed.store(true, Ordering::Relaxed);
+        state.last_servo_sample_us.store(
+            state.started.elapsed().as_micros() as u64 + 1,
+            Ordering::Release,
+        );
+        let intents = Intents::new();
+        let id = || proto::Id::Number(1);
+        let begin =
+            proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
+        let first = dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:first"));
+        let first: proto::ServoSessionResult = first.result_as().unwrap();
+        let old_token = first.session_id.unwrap();
+
+        state
+            .servo_session
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .last_seen = Instant::now() - SERVO_SESSION_TTL - Duration::from_millis(1);
+
+        let second = dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:second"));
+        let second: proto::ServoSessionResult = second.result_as().unwrap();
+        let new_token = second.session_id.unwrap();
+        assert_ne!(new_token, old_token);
+        assert!(state.servo_session_active.load(Ordering::Acquire));
+        assert_eq!(
+            state.servo_session.lock().unwrap().as_ref().unwrap().peer,
+            "uid:second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_the_owning_ipc_connection_releases_servo_lease_immediately() {
+        let (_dir, state) = state_over("");
+        state.homed.store(true, Ordering::Relaxed);
+        state.last_servo_sample_us.store(
+            state.started.elapsed().as_micros() as u64 + 1,
+            Ordering::Release,
+        );
+        let intents = Arc::new(Intents::new());
+        let socket_dir = tempfile::tempdir().unwrap();
+        let socket_path = socket_dir.path().join("robot.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let client = UnixStream::connect(&socket_path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let handler = tokio::spawn(handle(Arc::clone(&state), intents, server));
+
+        let request = proto::Request::call(
+            proto::Id::Number(1),
+            &proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false }),
+        );
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        let mut client = client;
+        client.write_all(&line).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let mut response = String::new();
+        reader.read_line(&mut response).await.unwrap();
+        let response: proto::Response = serde_json::from_str(&response).unwrap();
+        assert!(response.error.is_none());
+        assert!(state.servo_session_active.load(Ordering::Acquire));
+
+        drop(reader);
+        handler.await.unwrap().unwrap();
+        assert!(!state.servo_session_active.load(Ordering::Acquire));
+        assert!(state.servo_session.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn servo_maintenance_support_confirmation_and_hard_gates() {
+        for case in [
+            "unhomed", "fallen", "moving", "shutdown", "missing", "stale",
+        ] {
+            let (_dir, state) = state_over("");
+            let intents = Intents::new();
+            state.homed.store(case != "unhomed", Ordering::Release);
+            state.fallen.store(case == "fallen", Ordering::Release);
+            state.moving.store(case == "moving", Ordering::Release);
+            state.shutdown.store(case == "shutdown", Ordering::Release);
+            if case == "stale" {
+                std::thread::sleep(Duration::from_millis(260));
+            }
+            let sample = match case {
+                "missing" => 0,
+                "stale" => 1,
+                _ => state.started.elapsed().as_micros() as u64 + 1,
+            };
+            state.last_servo_sample_us.store(sample, Ordering::Release);
+            for supported in [false, true] {
+                let call =
+                    proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported });
+                let result =
+                    dispatch_with_peer(&state, &intents, proto::Id::Number(1), &call, Some("test"));
+                let allowed = supported && matches!(case, "unhomed" | "fallen");
+                assert_eq!(
+                    result.error.is_none(),
+                    allowed,
+                    "{case}, supported={supported}"
+                );
+                if allowed {
+                    assert_eq!(state.homed.load(Ordering::Acquire), case != "unhomed");
+                    assert!(!state.moving.load(Ordering::Acquire));
+                }
+            }
+        }
     }
 
     /// A `RobotState` over a real config file, for the two calls that write one.
@@ -5987,6 +6620,11 @@ mod tests {
     #[test]
     fn safe_to_restart_unless_forced_busy() {
         assert!(state().safe_to_restart().safe);
+        let leased = state();
+        leased.servo_session_active.store(true, Ordering::Release);
+        let leased = leased.safe_to_restart();
+        assert!(!leased.safe);
+        assert!(leased.reason.unwrap().contains("servo-maintenance"));
         let busy = RobotState::new(
             &Params::default(),
             std::path::Path::new("/test/robotd.toml"),

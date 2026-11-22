@@ -8,7 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mixed = args.len() == 3 && args[2] == "--mixed-feedback";
     if args.len() != 2 && !mixed {
-        return Err("usage: imu_readonly /dev/ttyS2 [--mixed-feedback] (exclusive bench access required)".into());
+        return Err(
+            "usage: imu_readonly /dev/ttyS2 [--mixed-feedback] (exclusive bench access required)"
+                .into(),
+        );
     }
     let port = serialport::new(&args[1], 1_000_000)
         .timeout(Duration::from_millis(30))
@@ -50,14 +53,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let raw = &blocks[0];
         imu.observe(Frame::feetech(raw), requested);
         let sample = imu.sample(Instant::now());
-        println!("{}", serde_json::json!({
-            "elapsed_ms":start.elapsed().as_millis(),"raw":raw,
-            "unix_ms":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
-            "index":index,"mixed_feedback":mixed,"motor_feedback":feedback,
-            "ready":sample.ready,"gyro_rad_s":sample.data.gyro,
-            "quat_wxyz":sample.data.quat,"gravity":sample.data.gravity,
-            "transaction_us":requested.elapsed().as_micros()
-        }));
+        println!(
+            "{}",
+            serde_json::json!({
+                "elapsed_ms":start.elapsed().as_millis(),"raw":raw,
+                "unix_ms":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+                "index":index,"mixed_feedback":mixed,"motor_feedback":feedback,
+                "ready":sample.ready,"gyro_rad_s":sample.data.gyro,
+                "quat_wxyz":sample.data.quat,"gravity":sample.data.gravity,
+                "transaction_us":requested.elapsed().as_micros()
+            })
+        );
         if let Some(remaining) = period.checked_sub(tick.elapsed()) {
             std::thread::sleep(remaining);
         }
@@ -68,7 +74,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if blocks.len() != 1 || blocks[0].as_slice() != [0] {
             return Err(format!("servo {id}: final torque not confirmed off: {blocks:?}").into());
         }
-        println!("{}", serde_json::json!({"servo_id":id,"torque_enable":0,"phase":"final"}));
+        println!(
+            "{}",
+            serde_json::json!({"servo_id":id,"torque_enable":0,"phase":"final"})
+        );
     }
     Ok(())
 }

@@ -3830,6 +3830,7 @@ dependencies = [
  "clap",
  "duck-control",
  "duck-ipc-proto",
+ "getrandom 0.4.3",
  "kinematics",
  "libc",
  "minisign",

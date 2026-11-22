@@ -11,6 +11,39 @@
 use crate::imu::ImuData;
 use crate::model::NUM_JOINTS;
 
+/// Validate common Studio servo write safety before delegating to a bus backend.
+pub fn validate_servo_maintenance(command: &duck_ipc_proto::ServoSessionCommand) -> Result<()> {
+    use duck_ipc_proto::ServoSessionCommand::WriteRegister;
+    let WriteRegister {
+        address,
+        data,
+        eeprom,
+        confirmed,
+        ..
+    } = command
+    else {
+        return Ok(());
+    };
+    if !(1..=4).contains(&data.len()) {
+        return Err(IoError::Bus(
+            "servo register payload length must be 1..=4".into(),
+        ));
+    }
+    if usize::from(*address) + data.len() > 256 {
+        return Err(IoError::Bus(
+            "servo register write exceeds address space".into(),
+        ));
+    }
+    // Persistent writes and shared dangerous addresses require operator confirmation.
+    // Persistence is protocol-specific; backends validate the marker against their own map.
+    if (*eeprom || matches!(*address, 5 | 6 | 8 | 9 | 11 | 18 | 19 | 33)) && !confirmed {
+        return Err(IoError::Bus(format!(
+            "servo register {address} requires explicit operator confirmation"
+        )));
+    }
+    Ok(())
+}
+
 /// One atomic sample of the robot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sensors {
@@ -149,6 +182,17 @@ pub trait RobotIo {
     /// costs a transaction of its own — about a millisecond. Negligible once a second, 5% of
     /// the budget at 50 Hz.
     fn slow_sensors(&mut self) -> Result<SlowSensors>;
+
+    /// One explicitly typed Studio operation, executed by robotd's control-thread bus owner.
+    /// Backends must validate IDs, address ranges and values before touching the bus.
+    fn servo_maintenance(
+        &mut self,
+        _command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>> {
+        Err(IoError::Bus(
+            "this servo backend does not implement Studio maintenance".into(),
+        ))
+    }
 
     /// Diagnostics the bus keeps about itself. Default to "nothing to report" so a fake or a
     /// future backend is not obliged to invent them.
@@ -313,6 +357,37 @@ impl RobotIo for FakeIo {
 mod tests {
     use super::*;
     use crate::model::DEFAULT_POSITION;
+
+    #[test]
+    fn servo_write_requires_confirmation_for_eeprom_and_dangerous_registers() {
+        use duck_ipc_proto::ServoSessionCommand::WriteRegister;
+        let command = |address, eeprom, confirmed| WriteRegister {
+            servo_id: 20,
+            address,
+            data: vec![1],
+            eeprom,
+            confirmed,
+        };
+        assert!(validate_servo_maintenance(&command(31, true, false)).is_err());
+        assert!(validate_servo_maintenance(&command(18, false, false)).is_err());
+        assert!(validate_servo_maintenance(&command(21, false, false)).is_ok());
+        assert!(validate_servo_maintenance(&command(21, true, true)).is_ok());
+    }
+
+    #[test]
+    fn servo_write_rejects_invalid_payload_bounds() {
+        use duck_ipc_proto::ServoSessionCommand::WriteRegister;
+        for (address, data) in [(0, vec![]), (255, vec![1, 2]), (20, vec![0; 5])] {
+            let command = WriteRegister {
+                servo_id: 20,
+                address,
+                data,
+                eeprom: true,
+                confirmed: true,
+            };
+            assert!(validate_servo_maintenance(&command).is_err());
+        }
+    }
 
     /// The loop's whole contract in slice 1: whatever it writes, it reads back. A FakeIo
     /// that ignored writes would make every hold-pose test pass vacuously.

@@ -455,6 +455,108 @@ pub fn replacement_target(missing: &[u8]) -> Option<u8> {
 }
 
 impl RobotIo for DynamixelIo {
+    fn servo_maintenance(
+        &mut self,
+        command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>> {
+        use duck_ipc_proto::ServoSessionCommand as Command;
+        fn valid_id(id: u8) -> Result<()> {
+            if JOINT_IDS.contains(&id) {
+                Ok(())
+            } else {
+                Err(IoError::Bus(format!("invalid Studio servo ID {id}")))
+            }
+        }
+        match command {
+            Command::Snapshot => {
+                let blocks = self
+                    .controller
+                    .sync_read_raw_data(&JOINT_IDS, 132, 10)
+                    .map_err(|e| IoError::Bus(format!("Studio Dynamixel snapshot: {e}")))?;
+                let torques = self
+                    .controller
+                    .sync_read_raw_data(&JOINT_IDS, 64, 1)
+                    .map_err(|e| IoError::Bus(format!("Studio Dynamixel torque snapshot: {e}")))?;
+                if blocks.len() != JOINT_IDS.len()
+                    || torques.len() != JOINT_IDS.len()
+                    || blocks.iter().any(|b| b.len() != 10)
+                    || torques.iter().any(|b| b.len() != 1)
+                {
+                    return Err(IoError::Bus("short Studio Dynamixel snapshot".into()));
+                }
+                let items = JOINT_IDS.iter().zip(blocks).zip(torques)
+                    .map(|((&id, raw), torque)| serde_json::json!({"id": id, "raw": raw, "torque": torque[0] != 0}))
+                    .collect::<Vec<_>>();
+                serde_json::to_vec(
+                    &serde_json::json!({"online": items.len(), "ids": JOINT_IDS, "items": items}),
+                )
+                .map_err(|e| IoError::Bus(format!("encode servo snapshot: {e}")))
+            }
+            Command::ReadRegister {
+                servo_id,
+                address,
+                length,
+            } => {
+                valid_id(*servo_id)?;
+                if !(1..=32).contains(length) || usize::from(*address) + usize::from(*length) > 256
+                {
+                    return Err(IoError::Bus("invalid Studio register read range".into()));
+                }
+                self.controller
+                    .read_raw_data(*servo_id, *address, *length)
+                    .map_err(|e| IoError::Bus(format!("Studio register read: {e}")))
+            }
+            Command::WriteRegister {
+                servo_id,
+                address,
+                data,
+                eeprom,
+                confirmed: _,
+            } => {
+                valid_id(*servo_id)?;
+                validate_studio_dynamixel_write(*address, data, *eeprom)?;
+                self.controller
+                    .write_raw_data(*servo_id, *address, data.clone())
+                    .map_err(|e| IoError::Bus(format!("Studio register write: {e}")))?;
+                Ok(b"ok".to_vec())
+            }
+            Command::SetTorque { on, servo_ids } => {
+                let ids = if servo_ids.is_empty() {
+                    JOINT_IDS.to_vec()
+                } else {
+                    servo_ids.clone()
+                };
+                if ids.is_empty() || ids.iter().any(|id| !JOINT_IDS.contains(id)) {
+                    return Err(IoError::Bus("invalid Studio torque servo IDs".into()));
+                }
+                for id in ids {
+                    self.controller
+                        .write_torque_enable(id, *on)
+                        .map_err(|e| IoError::Bus(format!("set torque {on} on {id}: {e}")))?;
+                }
+                Ok(b"ok".to_vec())
+            }
+            Command::SyncGoals { goals } => {
+                if goals.is_empty() || goals.len() > JOINT_IDS.len() {
+                    return Err(IoError::Bus("invalid Studio goal count".into()));
+                }
+                let mut ids = Vec::new();
+                let mut positions = Vec::new();
+                for goal in goals {
+                    valid_id(goal.servo_id)?;
+                    if ids.contains(&goal.servo_id) || goal.position > 4095 || goal.speed > 4095 {
+                        return Err(IoError::Bus("invalid or duplicate Studio goal".into()));
+                    }
+                    ids.push(goal.servo_id);
+                    positions.push(2.0 * PI * f64::from(goal.position) / 4096.0 - PI);
+                }
+                self.controller
+                    .sync_write_goal_position(&ids, &positions)
+                    .map_err(|e| IoError::Bus(format!("write Studio Dynamixel goals: {e}")))?;
+                Ok(b"ok".to_vec())
+            }
+        }
+    }
     fn read(&mut self) -> Result<Sensors> {
         let blocks = self
             .controller
@@ -642,6 +744,26 @@ impl RobotIo for DynamixelIo {
     }
 }
 
+fn validate_studio_dynamixel_write(address: u8, data: &[u8], eeprom: bool) -> Result<()> {
+    const WRITABLE: &[u8] = &[
+        7, 8, 9, 10, 11, 12, 13, 20, 21, 22, 23, 24, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
+        38, 39, 40, 44, 48, 52, 63, 64, 65, 68, 69, 70, 80, 84, 88, 98, 108, 112, 116, 132, 136,
+        140, 144, 146,
+    ];
+    if !WRITABLE.contains(&address) || !(1..=4).contains(&data.len()) {
+        return Err(IoError::Bus(format!(
+            "Dynamixel register {address} or payload length is not allowed"
+        )));
+    }
+    let end = usize::from(address) + data.len();
+    if ((address <= 63) != eeprom) || end > 147 || (address <= 63 && end > 64) {
+        return Err(IoError::Bus(format!(
+            "Dynamixel EEPROM flag or register range is invalid at {address}"
+        )));
+    }
+    Ok(())
+}
+
 fn dynamixel_read_ids(embedded_imu: bool) -> Vec<u8> {
     let mut ids = Vec::with_capacity(NUM_JOINTS + if embedded_imu { 1 } else { 0 });
     if embedded_imu {
@@ -654,6 +776,16 @@ fn dynamixel_read_ids(embedded_imu: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_dynamixel_write_allowlist_enforces_eeprom_marker_and_bounds() {
+        assert!(validate_studio_dynamixel_write(31, &[0, 0], true).is_ok());
+        assert!(validate_studio_dynamixel_write(31, &[0, 0], false).is_err());
+        assert!(validate_studio_dynamixel_write(132, &[0; 4], false).is_ok());
+        assert!(validate_studio_dynamixel_write(132, &[0; 4], true).is_err());
+        assert!(validate_studio_dynamixel_write(63, &[0, 0], true).is_err());
+        assert!(validate_studio_dynamixel_write(146, &[0, 0], false).is_err());
+    }
 
     #[test]
     fn independent_imu_mode_reads_only_the_joint_ids() {
