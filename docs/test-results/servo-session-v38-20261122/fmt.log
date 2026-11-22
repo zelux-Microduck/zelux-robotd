@@ -1,0 +1,188 @@
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/duck-ipc-proto/src/lib.rs:5475:
+ 
+     #[test]
+     fn servo_support_confirmation_is_explicit_boolean() {
+-        let legacy: ServoSessionParams = serde_json::from_value(serde_json::json!({"action":"begin"})).unwrap();
++        let legacy: ServoSessionParams =
++            serde_json::from_value(serde_json::json!({"action":"begin"})).unwrap();
+         assert_eq!(legacy, ServoSessionParams::Begin { supported: false });
+-        let supported: ServoSessionParams = serde_json::from_value(serde_json::json!({"action":"begin","supported":true})).unwrap();
++        let supported: ServoSessionParams =
++            serde_json::from_value(serde_json::json!({"action":"begin","supported":true})).unwrap();
+         assert_eq!(supported, ServoSessionParams::Begin { supported: true });
+-        assert!(serde_json::from_value::<ServoSessionParams>(serde_json::json!({"action":"begin","supported":"true"})).is_err());
++        assert!(
++            serde_json::from_value::<ServoSessionParams>(
++                serde_json::json!({"action":"begin","supported":"true"})
++            )
++            .is_err()
++        );
+     }
+ 
+     #[test]
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:2196:
+             Ok(sensors) => {
+                 state.consecutive_errors.store(0, Ordering::Relaxed);
+                 state.last_servo_sample_us.store(
+-                    state.started.elapsed().as_micros() as u64 + 1, Ordering::Release);
++                    state.started.elapsed().as_micros() as u64 + 1,
++                    Ordering::Release,
++                );
+                 sensors_read_ns = read_at;
+                 Some(sensors)
+             }
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:3345:
+         // Studio maintenance is executed only by the bus-owning control loop.
+         if let Some(request) = state.servo_maintenance.try_next() {
+             if fresh.is_none() || !state.servo_session_active.load(Ordering::Acquire) {
+-                request.complete(Err("servo feedback unavailable or maintenance session ended".into()));
++                request.complete(Err(
++                    "servo feedback unavailable or maintenance session ended".into(),
++                ));
+             } else if request.expired() {
+                 request.complete(Err(
+                     "servo maintenance request expired before execution".into()
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:3405:
+                 maintenance_was_active = false;
+             }
+             if !maintenance_was_active {
+-            match safety.apply(targets, hold, gain) {
+-                Ok(applied) => limits.extend(applied.limits),
+-                Err(e) => tracing::warn!(error = %e, "bus write failed"),
++                match safety.apply(targets, hold, gain) {
++                    Ok(applied) => limits.extend(applied.limits),
++                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
++                }
+             }
+-            }
+         }
+ 
+         // Only assemble a frame when somebody is subscribed. On a robot nobody usually is,
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:4751:
+         }),
+         Action::Begin { supported } => {
+             let sample = state.last_servo_sample_us.load(Ordering::Acquire);
+-            let stale = sample == 0 || (state.started.elapsed().as_micros() as u64 + 1)
+-                .saturating_sub(sample) > 250_000;
++            let stale = sample == 0
++                || (state.started.elapsed().as_micros() as u64 + 1).saturating_sub(sample)
++                    > 250_000;
+             let reason = if state.shutdown.load(Ordering::Acquire) {
+                 Some("机器人正在关机，不能开始舵机维护")
+             } else if state.moving.load(Ordering::Acquire) {
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:4759:
+                 Some("机器人正在运动或归位，请等待动作结束再开始舵机维护")
+             } else if stale {
+                 Some("舵机反馈未就绪或超过 250ms 未更新，请检查总线与 robotd 控制环")
+-            } else if (!state.homed.load(Ordering::Acquire)
+-                || state.fallen.load(Ordering::Acquire)) && !supported {
+-                Some("机器人尚未归位或姿态不适合站立维护，请先固定支撑机体并确认维护；不会自动归位或改变扭矩")
++            } else if (!state.homed.load(Ordering::Acquire) || state.fallen.load(Ordering::Acquire))
++                && !supported
++            {
++                Some(
++                    "机器人尚未归位或姿态不适合站立维护，请先固定支撑机体并确认维护；不会自动归位或改变扭矩",
++                )
+             } else {
+                 None
+             };
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:4768:
+             if let Some(reason) = reason {
+                 return proto::Response::err(
+                     Some(id),
+-                    proto::Error::new(
+-                        proto::code::BUSY,
+-                        reason,
+-                    ),
++                    proto::Error::new(proto::code::BUSY, reason),
+                 );
+             }
+             match state.servo_session.lock() {
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:5605:
+     fn servo_maintenance_lease_is_connection_bound_and_same_owner_is_idempotent() {
+         let (_dir, state) = state_over("");
+         state.homed.store(true, Ordering::Relaxed);
+-        state.last_servo_sample_us.store(state.started.elapsed().as_micros() as u64 + 1, Ordering::Release);
++        state.last_servo_sample_us.store(
++            state.started.elapsed().as_micros() as u64 + 1,
++            Ordering::Release,
++        );
+         let intents = Intents::new();
+         let id = || proto::Id::Number(1);
+-        let begin = proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
++        let begin =
++            proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
+         let first =
+             dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:agent-connection"));
+         let first: proto::ServoSessionResult = first.result_as().unwrap();
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:5673:
+     fn expired_servo_maintenance_lease_can_be_reclaimed_by_a_new_connection() {
+         let (_dir, state) = state_over("");
+         state.homed.store(true, Ordering::Relaxed);
+-        state.last_servo_sample_us.store(state.started.elapsed().as_micros() as u64 + 1, Ordering::Release);
++        state.last_servo_sample_us.store(
++            state.started.elapsed().as_micros() as u64 + 1,
++            Ordering::Release,
++        );
+         let intents = Intents::new();
+         let id = || proto::Id::Number(1);
+-        let begin = proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
++        let begin =
++            proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
+         let first = dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:first"));
+         let first: proto::ServoSessionResult = first.result_as().unwrap();
+         let old_token = first.session_id.unwrap();
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:5705:
+     async fn closing_the_owning_ipc_connection_releases_servo_lease_immediately() {
+         let (_dir, state) = state_over("");
+         state.homed.store(true, Ordering::Relaxed);
+-        state.last_servo_sample_us.store(state.started.elapsed().as_micros() as u64 + 1, Ordering::Release);
++        state.last_servo_sample_us.store(
++            state.started.elapsed().as_micros() as u64 + 1,
++            Ordering::Release,
++        );
+         let intents = Arc::new(Intents::new());
+         let socket_dir = tempfile::tempdir().unwrap();
+         let socket_path = socket_dir.path().join("robot.sock");
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:5737:
+ 
+     #[test]
+     fn servo_maintenance_support_confirmation_and_hard_gates() {
+-        for case in ["unhomed", "fallen", "moving", "shutdown", "missing", "stale"] {
++        for case in [
++            "unhomed", "fallen", "moving", "shutdown", "missing", "stale",
++        ] {
+             let (_dir, state) = state_over("");
+             let intents = Intents::new();
+             state.homed.store(case != "unhomed", Ordering::Release);
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:5744:
+             state.fallen.store(case == "fallen", Ordering::Release);
+             state.moving.store(case == "moving", Ordering::Release);
+             state.shutdown.store(case == "shutdown", Ordering::Release);
+-            if case == "stale" { std::thread::sleep(Duration::from_millis(260)); }
++            if case == "stale" {
++                std::thread::sleep(Duration::from_millis(260));
++            }
+             let sample = match case {
+                 "missing" => 0,
+                 "stale" => 1,
+Diff in /home/qing/servo-v38-20261122.4ZZcF5/source/robotd/src/main.rs:5752:
+             };
+             state.last_servo_sample_us.store(sample, Ordering::Release);
+             for supported in [false, true] {
+-                let call = proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported });
+-                let result = dispatch_with_peer(&state, &intents, proto::Id::Number(1), &call, Some("test"));
++                let call =
++                    proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported });
++                let result =
++                    dispatch_with_peer(&state, &intents, proto::Id::Number(1), &call, Some("test"));
+                 let allowed = supported && matches!(case, "unhomed" | "fallen");
+-                assert_eq!(result.error.is_none(), allowed, "{case}, supported={supported}");
++                assert_eq!(
++                    result.error.is_none(),
++                    allowed,
++                    "{case}, supported={supported}"
++                );
+                 if allowed {
+                     assert_eq!(state.homed.load(Ordering::Acquire), case != "unhomed");
+                     assert!(!state.moving.load(Ordering::Acquire));

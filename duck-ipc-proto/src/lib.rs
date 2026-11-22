@@ -360,7 +360,11 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v32: robot.health includes the process-start IMU identity and configuration revision.
 /// v33: robot.imu.configure writes IMU model/calibration through robotd's privileged config writer.
 /// v34: robot.imu.restart requests a safety-gated robotd restart through the root daemon.
-pub const API_VERSION: u32 = 34;
+/// v35: robot.servoSession brokers Studio maintenance commands through robotd's bus owner.
+/// v36: servo-session status and begin results identify the active bus protocol.
+/// v37: servo register writes carry an explicit confirmation field.
+/// v38: servo begin explicitly confirms physical support for pre-home maintenance.
+pub const API_VERSION: u32 = 38;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -517,6 +521,8 @@ pub mod method {
     pub const ROBOT_MODEL_API: &str = "robot.modelApi";
     /// Is a telepresence session live?
     pub const ROBOT_SESSION_ACTIVE: &str = "robot.remoteSessionActive";
+    /// Acquire/query/release a Studio servo-maintenance lease; robotd remains bus owner.
+    pub const ROBOT_SERVO_SESSION: &str = "robot.servoSession";
 
     // ── intents ──────────────────────────────────────────────────────────────
     //
@@ -929,6 +935,8 @@ pub enum Call {
     RobotRestartImu(ImuRestartParams),
     RobotModelApi,
     RobotRemoteSessionActive,
+    /// Studio maintenance lease and typed operations, executed by the control-thread bus owner.
+    RobotServoSession(ServoSessionParams),
 
     // ── intents ──────────────────────────────────────────────────────────────
     /// Continuous. Send as a notification.
@@ -1121,6 +1129,7 @@ impl Call {
             Call::RobotRestartImu(_) => method::ROBOT_RESTART_IMU,
             Call::RobotModelApi => method::ROBOT_MODEL_API,
             Call::RobotRemoteSessionActive => method::ROBOT_SESSION_ACTIVE,
+            Call::RobotServoSession(_) => method::ROBOT_SERVO_SESSION,
             Call::RobotMove(_) => method::ROBOT_MOVE,
             Call::RobotHead(_) => method::ROBOT_HEAD,
             Call::RobotLook(_) => method::ROBOT_LOOK,
@@ -1205,6 +1214,7 @@ impl Call {
                 // Persistent IMU configuration; the caller still has to request a safe restart.
                 | Call::RobotConfigureImu(_)
                 | Call::RobotRestartImu(_)
+                | Call::RobotServoSession(_)
                 // Bonding a pad to this robot changes what may drive it, which is the most
                 // consequential thing in this namespace — a paired pad can enable the policy.
                 // `pad.status` is a read and stays ungated.
@@ -1307,6 +1317,7 @@ impl Call {
             | Call::RobotPolicies
             | Call::RobotModel
             | Call::RobotMode => (Robot, Prompt),
+            Call::RobotServoSession(_) => (Robot, Operation),
             // Intents and one-shot skills. All fast: they store a value the control loop reads on
             // its next tick, and none of them waits for the robot to finish anything.
             Call::RobotMove(_)
@@ -1455,6 +1466,7 @@ impl Call {
             Call::RobotRemoveSkill(p) => encode(p),
             Call::RobotConfigureImu(p) => encode(p),
             Call::RobotRestartImu(p) => encode(p),
+            Call::RobotServoSession(p) => encode(p),
             Call::Status
             | Call::Subscribe
             | Call::RobotSafeToRestart
@@ -1519,6 +1531,7 @@ impl Call {
             method::ROBOT_RESTART_IMU => Call::RobotRestartImu(decode(params)?),
             method::ROBOT_MODEL_API => Call::RobotModelApi,
             method::ROBOT_SESSION_ACTIVE => Call::RobotRemoteSessionActive,
+            method::ROBOT_SERVO_SESSION => Call::RobotServoSession(decode(params)?),
             method::ROBOT_MOVE => Call::RobotMove(decode(params)?),
             method::ROBOT_HEAD => Call::RobotHead(decode(params)?),
             method::ROBOT_LOOK => Call::RobotLook(decode(params)?),
@@ -1662,6 +1675,14 @@ pub mod test_support {
             Call::RobotRestartImu(ImuRestartParams {
                 expected: "revision".into(),
                 confirmed: true,
+            }),
+            Call::RobotServoSession(ServoSessionParams::Command {
+                session_id: "session-test".into(),
+                command: ServoSessionCommand::ReadRegister {
+                    servo_id: 10,
+                    address: 56,
+                    length: 2,
+                },
             }),
             Call::RobotModelApi,
             Call::RobotRemoteSessionActive,
@@ -3298,6 +3319,72 @@ pub struct ImuConfigParams {
 pub struct ImuRestartParams {
     pub expected: String,
     pub confirmed: bool,
+}
+
+/// The finite set of hardware operations Studio may request while holding a maintenance lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServoSessionCommand {
+    Snapshot,
+    ReadRegister {
+        servo_id: u8,
+        address: u8,
+        length: u8,
+    },
+    WriteRegister {
+        servo_id: u8,
+        address: u8,
+        data: Vec<u8>,
+        eeprom: bool,
+        confirmed: bool,
+    },
+    SetTorque {
+        on: bool,
+        servo_ids: Vec<u8>,
+    },
+    SyncGoals {
+        goals: Vec<ServoGoal>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServoGoal {
+    pub servo_id: u8,
+    pub position: u16,
+    pub speed: u16,
+}
+
+/// A robotd-owned servo maintenance action. Tagged variants make invalid combinations
+/// (e.g. `end` without a lease id or `status` with a write command) unrepresentable.
+/// This contract never grants another process a UART handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServoSessionParams {
+    Status,
+    Begin {
+        /// Operator confirms the robot is physically supported for calibration.
+        #[serde(default)]
+        supported: bool,
+    },
+    End {
+        session_id: String,
+    },
+    Command {
+        session_id: String,
+        command: ServoSessionCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServoSessionResult {
+    pub active: bool,
+    pub session_id: Option<String>,
+    pub bus_protocol: Option<String>,
+    pub online: Option<u8>,
+    pub data: Option<Vec<u8>>,
+    pub reason: Option<String>,
 }
 
 /// Answer to [`Call::RobotHealth`].
@@ -5134,6 +5221,7 @@ macro_rules! log_startup_identity {
 /// clock RTCP sender reports are stated in, read together in `media.video` so a peer can
 /// relate the two.
 pub mod clock {
+    #[cfg(unix)]
     fn read(clock: libc::clockid_t) -> u64 {
         let mut ts = libc::timespec {
             tv_sec: 0,
@@ -5147,13 +5235,34 @@ pub mod clock {
     }
 
     /// `CLOCK_MONOTONIC`, nanoseconds.
+    #[cfg(unix)]
     pub fn monotonic_ns() -> u64 {
         read(libc::CLOCK_MONOTONIC)
     }
 
     /// `CLOCK_REALTIME`, nanoseconds since the Unix epoch.
+    #[cfg(unix)]
     pub fn realtime_ns() -> u64 {
         read(libc::CLOCK_REALTIME)
+    }
+
+    /// Monotonic nanoseconds for protocol tests and local tooling on Windows.
+    #[cfg(windows)]
+    pub fn monotonic_ns() -> u64 {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+
+    /// Realtime nanoseconds since the Unix epoch on Windows.
+    #[cfg(windows)]
+    pub fn realtime_ns() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
     }
 
     #[cfg(test)]
@@ -5303,7 +5412,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            67,
+            70,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -5356,6 +5465,42 @@ mod tests {
             assert_eq!(request.method, call.method(), "{line}");
             assert_eq!(request.as_call().unwrap(), call, "{line}");
         }
+    }
+
+    #[test]
+    fn servo_session_rejects_invalid_action_shapes() {
+        let invalid = serde_json::json!({"action":"end"});
+        assert!(serde_json::from_value::<ServoSessionParams>(invalid).is_err());
+    }
+
+    #[test]
+    fn servo_support_confirmation_is_explicit_boolean() {
+        let legacy: ServoSessionParams =
+            serde_json::from_value(serde_json::json!({"action":"begin"})).unwrap();
+        assert_eq!(legacy, ServoSessionParams::Begin { supported: false });
+        let supported: ServoSessionParams =
+            serde_json::from_value(serde_json::json!({"action":"begin","supported":true})).unwrap();
+        assert_eq!(supported, ServoSessionParams::Begin { supported: true });
+        assert!(
+            serde_json::from_value::<ServoSessionParams>(
+                serde_json::json!({"action":"begin","supported":"true"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn servo_write_requires_explicit_eeprom_and_confirmation_fields() {
+        let legacy = serde_json::json!({
+            "op":"write_register", "servo_id":20, "address":31,
+            "data":[0,0], "eeprom":true
+        });
+        assert!(serde_json::from_value::<ServoSessionCommand>(legacy).is_err());
+        let current = serde_json::json!({
+            "op":"write_register", "servo_id":20, "address":31,
+            "data":[0,0], "eeprom":true, "confirmed":true
+        });
+        assert!(serde_json::from_value::<ServoSessionCommand>(current).is_ok());
     }
 
     #[test]
@@ -5507,6 +5652,7 @@ mod tests {
                 method::PIN,
                 method::ROBOT_CONFIGURE_IMU,
                 method::ROBOT_RESTART_IMU,
+                method::ROBOT_SERVO_SESSION,
                 // Powering the machine off is as consequential as rebooting it.
                 method::ROBOT_SHUTDOWN,
                 // Replacing the policy set is at least as consequential as bonding a pad: it

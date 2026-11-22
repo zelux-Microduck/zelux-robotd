@@ -104,16 +104,27 @@ mod tests {
     #[test]
     fn guided_correction_composes_after_the_model_mount() {
         let mut imu = a1();
-        let correction = [std::f64::consts::FRAC_1_SQRT_2, 0.0, 0.0,
-            std::f64::consts::FRAC_1_SQRT_2];
+        let correction = [
+            std::f64::consts::FRAC_1_SQRT_2,
+            0.0,
+            0.0,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ];
         imu.mount_correction_wxyz = Some(correction);
         let resolved = imu.resolve_mount(BusProtocol::FeetechSts).unwrap();
         let base = ImuModel::QingmuA1.mount_wxyz();
         let expected = [
-            correction[0] * base[0] - correction[1] * base[1] - correction[2] * base[2] - correction[3] * base[3],
-            correction[0] * base[1] + correction[1] * base[0] + correction[2] * base[3] - correction[3] * base[2],
-            correction[0] * base[2] - correction[1] * base[3] + correction[2] * base[0] + correction[3] * base[1],
-            correction[0] * base[3] + correction[1] * base[2] - correction[2] * base[1] + correction[3] * base[0],
+            correction[0] * base[0]
+                - correction[1] * base[1]
+                - correction[2] * base[2]
+                - correction[3] * base[3],
+            correction[0] * base[1] + correction[1] * base[0] + correction[2] * base[3]
+                - correction[3] * base[2],
+            correction[0] * base[2] - correction[1] * base[3]
+                + correction[2] * base[0]
+                + correction[3] * base[1],
+            correction[0] * base[3] + correction[1] * base[2] - correction[2] * base[1]
+                + correction[3] * base[0],
         ];
         for (got, want) in resolved.into_iter().zip(expected) {
             assert!((got - want).abs() < 1e-12);

@@ -172,6 +172,106 @@ impl FeetechIo {
         Some(imu.sample(now).data)
     }
 
+    /// Executes Studio's typed maintenance operations on this already-open controller.
+    pub fn servo_maintenance(
+        &mut self,
+        command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>> {
+        use duck_ipc_proto::ServoSessionCommand as Command;
+        match command {
+            Command::Snapshot => {
+                let blocks = self
+                    .controller
+                    .sync_read_raw_data(&JOINT_IDS, READ_ADDR, READ_LEN)
+                    .map_err(|e| IoError::Bus(format!("Studio servo snapshot: {e}")))?;
+                if blocks.len() != JOINT_IDS.len() {
+                    return Err(IoError::ShortRead {
+                        what: "Studio servo snapshot",
+                        expected: JOINT_IDS.len(),
+                        got: blocks.len(),
+                    });
+                }
+                let torques = self
+                    .controller
+                    .sync_read_raw_data(&JOINT_IDS, 40, 1)
+                    .map_err(|e| IoError::Bus(format!("Studio servo torque snapshot: {e}")))?;
+                if torques.len() != JOINT_IDS.len() || torques.iter().any(|block| block.len() != 1)
+                {
+                    return Err(IoError::Bus("short Studio servo torque snapshot".into()));
+                }
+                serde_json::to_vec(&serde_json::json!({
+                    "online": blocks.len(), "ids": JOINT_IDS,
+                    "items": JOINT_IDS.iter().zip(blocks).zip(torques).map(|((&id, raw), torque)| serde_json::json!({"id": id, "raw": raw, "torque": torque[0] != 0})).collect::<Vec<_>>()
+                })).map_err(|e| IoError::Bus(format!("encode servo snapshot: {e}")))
+            }
+            Command::ReadRegister {
+                servo_id,
+                address,
+                length,
+            } => {
+                validate_studio_id(*servo_id)?;
+                if !(1..=32).contains(length) || usize::from(*address) + usize::from(*length) > 128
+                {
+                    return Err(IoError::Bus("invalid Studio register read range".into()));
+                }
+                self.controller
+                    .read_raw_data(*servo_id, *address, *length)
+                    .map_err(|e| {
+                        IoError::Bus(format!("read servo {servo_id} register {address}: {e}"))
+                    })
+            }
+            Command::WriteRegister {
+                servo_id,
+                address,
+                data,
+                eeprom,
+                confirmed: _,
+            } => {
+                validate_studio_id(*servo_id)?;
+                validate_studio_write_range(*address, data, *eeprom)?;
+                self.controller
+                    .write_raw_data(*servo_id, *address, data.clone())
+                    .map_err(|e| {
+                        IoError::Bus(format!("write servo {servo_id} register {address}: {e}"))
+                    })?;
+                Ok(b"ok".to_vec())
+            }
+            Command::SetTorque { on, servo_ids } => {
+                let ids = studio_ids(servo_ids)?;
+                let data = vec![vec![u8::from(*on)]; ids.len()];
+                self.controller
+                    .sync_write_raw_data(&ids, 40, &data)
+                    .map_err(|e| IoError::Bus(format!("set Studio servo torque: {e}")))?;
+                Ok(b"ok".to_vec())
+            }
+            Command::SyncGoals { goals } => {
+                if goals.is_empty() || goals.len() > JOINT_IDS.len() {
+                    return Err(IoError::Bus(
+                        "invalid Studio synchronized goal count".into(),
+                    ));
+                }
+                let mut ids = Vec::with_capacity(goals.len());
+                let mut data = Vec::with_capacity(goals.len());
+                for goal in goals {
+                    validate_studio_id(goal.servo_id)?;
+                    if ids.contains(&goal.servo_id) || goal.position > 4095 || goal.speed > 3400 {
+                        return Err(IoError::Bus(
+                            "invalid or duplicate Studio servo goal".into(),
+                        ));
+                    }
+                    ids.push(goal.servo_id);
+                    let mut bytes = goal.position.to_le_bytes().to_vec();
+                    bytes.extend_from_slice(&goal.speed.to_le_bytes());
+                    data.push(bytes);
+                }
+                self.controller
+                    .sync_write_raw_data(&ids, 41, &data)
+                    .map_err(|e| IoError::Bus(format!("write Studio servo goals: {e}")))?;
+                Ok(b"ok".to_vec())
+            }
+        }
+    }
+
     pub fn open(port: &str, config: FeetechConfig) -> Result<Self> {
         Ok(Self {
             controller: open_controller(port, BAUD_RATE)?,
@@ -456,6 +556,36 @@ impl FeetechIo {
 }
 
 /// The serial port at `baud`, wrapped in a Feetech-protocol controller.
+fn validate_studio_id(id: u8) -> Result<()> {
+    if JOINT_IDS.contains(&id) {
+        Ok(())
+    } else {
+        Err(IoError::Bus(format!(
+            "servo ID {id} is not a configured joint"
+        )))
+    }
+}
+
+fn studio_ids(ids: &[u8]) -> Result<Vec<u8>> {
+    let ids = if ids.is_empty() {
+        JOINT_IDS.to_vec()
+    } else {
+        ids.to_vec()
+    };
+    if ids.len() > JOINT_IDS.len() {
+        return Err(IoError::Bus(
+            "too many servo IDs in Studio torque request".into(),
+        ));
+    }
+    for (index, id) in ids.iter().enumerate() {
+        validate_studio_id(*id)?;
+        if ids[..index].contains(id) {
+            return Err(IoError::Bus(format!("duplicate servo ID {id}")));
+        }
+    }
+    Ok(ids)
+}
+
 fn open_controller(port: &str, baud: u32) -> Result<Sts3215Controller> {
     let serial = serialport::new(port, baud)
         .timeout(READ_TIMEOUT)
@@ -513,6 +643,28 @@ fn rad_to_raw(rad: f64, direction: f64) -> u16 {
 /// is not what any caller of `set_gain` means — limp is a low gain, torque off is `set_torque`.
 fn scale_gain(kp: u16, p_scale: f64) -> u8 {
     (f64::from(kp) * p_scale).round().clamp(1.0, 254.0) as u8
+}
+
+fn validate_studio_write_range(address: u8, data: &[u8], eeprom: bool) -> Result<()> {
+    const WRITABLE: &[u8] = &[
+        5, 6, 8, 9, 11, 18, 19, 21, 22, 23, 24, 26, 27, 31, 33, 34, 35, 36, 37, 38, 39, 40, 42, 44,
+        46, 48, 55, 85,
+    ];
+    const EEPROM: &[u8] = &[
+        5, 6, 8, 9, 11, 18, 19, 21, 22, 23, 24, 26, 27, 31, 33, 34, 35, 36, 37, 38, 39, 42, 44, 46,
+        48, 55, 85,
+    ];
+    if !WRITABLE.contains(&address) || !(1..=4).contains(&data.len()) {
+        return Err(IoError::Bus(format!(
+            "servo register {address} or payload length is not allowed"
+        )));
+    }
+    if EEPROM.contains(&address) != eeprom || usize::from(address) + data.len() > 128 {
+        return Err(IoError::Bus(format!(
+            "Feetech EEPROM flag or register range is invalid at {address}"
+        )));
+    }
+    Ok(())
 }
 
 /// One servo's feedback block, decoded.
@@ -656,6 +808,13 @@ impl RobotIo for FeetechIo {
         })
     }
 
+    fn servo_maintenance(
+        &mut self,
+        command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>> {
+        FeetechIo::servo_maintenance(self, command)
+    }
+
     fn imu_ready(&self) -> bool {
         self.imu_dxl
             .as_ref()
@@ -673,6 +832,16 @@ impl RobotIo for FeetechIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_write_allowlist_enforces_eeprom_marker_and_bounds() {
+        assert!(validate_studio_write_range(31, &[0, 0], true).is_ok());
+        assert!(validate_studio_write_range(31, &[0, 0], false).is_err());
+        assert!(validate_studio_write_range(40, &[0], false).is_ok());
+        assert!(validate_studio_write_range(40, &[0], true).is_err());
+        assert!(validate_studio_write_range(31, &[0; 5], true).is_err());
+        assert!(validate_studio_write_range(127, &[0, 0], false).is_err());
+    }
 
     /// 2048 is 0 rad and a quarter turn is 1024 counts — the XL330's mapping, which is what
     /// lets `DEFAULT_POSITION` be shared between the two robots.

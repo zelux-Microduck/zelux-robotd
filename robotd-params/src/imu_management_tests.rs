@@ -61,8 +61,12 @@ fn calibration_write_is_revision_guarded_and_model_selection_clears_it() {
         "[bus]\nprotocol = \"feetech-sts\"\n[bus.imu]\nsource = \"imu-dxl\"\nmodel = \"qingmu-a1\"\n").unwrap();
     let params = Params::load(&file, true).unwrap();
     let revision = imu_management::revision(params.bus.protocol, &params.bus.imu);
-    let correction = [std::f64::consts::FRAC_1_SQRT_2, 0.0, 0.0,
-        std::f64::consts::FRAC_1_SQRT_2];
+    let correction = [
+        std::f64::consts::FRAC_1_SQRT_2,
+        0.0,
+        0.0,
+        std::f64::consts::FRAC_1_SQRT_2,
+    ];
     edit::set_imu_mount_correction(&file, correction, &revision).unwrap();
     let calibrated = Params::load(&file, true).unwrap();
     assert_eq!(calibrated.bus.imu.mount_correction_wxyz, Some(correction));
@@ -72,10 +76,24 @@ fn calibration_write_is_revision_guarded_and_model_selection_clears_it() {
 
     let next = imu_management::revision(calibrated.bus.protocol, &calibrated.bus.imu);
     edit::select_imu_model(&file, ImuModel::QingmuA1, &next).unwrap();
-    assert_eq!(Params::load(&file, true).unwrap().bus.imu.mount_correction_wxyz, Some(correction));
+    assert_eq!(
+        Params::load(&file, true)
+            .unwrap()
+            .bus
+            .imu
+            .mount_correction_wxyz,
+        Some(correction)
+    );
 
     let calibrated = Params::load(&file, true).unwrap();
     let revision = imu_management::revision(calibrated.bus.protocol, &calibrated.bus.imu);
     edit::select_imu_model(&file, ImuModel::QingmuB1, &revision).unwrap_err();
-    assert_eq!(Params::load(&file, true).unwrap().bus.imu.mount_correction_wxyz, Some(correction));
+    assert_eq!(
+        Params::load(&file, true)
+            .unwrap()
+            .bus
+            .imu
+            .mount_correction_wxyz,
+        Some(correction)
+    );
 }

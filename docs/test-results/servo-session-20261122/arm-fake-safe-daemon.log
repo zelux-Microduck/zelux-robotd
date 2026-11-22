@@ -1,0 +1,9 @@
+[2m2026-11-22T02:30:18.581210Z[0m [33m WARN[0m [2mrobotd[0m[2m:[0m could not publish this process's identity [3merror[0m[2m=[0m/run/robotd/identity.json: No such file or directory (os error 2)
+[2m2026-11-22T02:30:18.582612Z[0m [33m WARN[0m [2mrobotd[0m[2m:[0m starting [3mservice[0m[2m=[0m"robotd" [3mbuild[0m[2m=[0m0.15.0 (rev unknown, not a CI build) [3mexe[0m[2m=[0m/home/qing/servo-v37-20261122.VQPfq0/zelux-robotd-0.15.0+servo.v37.20261122-arm64/bin/robotd [3mpid[0m[2m=[0m117242
+[2m2026-11-22T02:30:18.592729Z[0m [32m INFO[0m [2mrobotd[0m[2m:[0m serving robot IPC [3mpath[0m[2m=[0m/home/qing/servo-v37-20261122.VQPfq0/smoke-safe.sock [3mmode[0m[2m=[0m"660" [3mmodel_api[0m[2m=[0m2
+[2m2026-11-22T02:30:18.595738Z[0m [33m WARN[0m [2mrobotd[0m[2m:[0m --fake: no bus, no robot
+[2m2026-11-22T02:30:18.597936Z[0m [33m WARN[0m [2mrobotd[0m[2m:[0m policy disabled; holding the startup pose
+[2m2026-11-22T02:30:18.598083Z[0m [33m WARN[0m [2mrobotd[0m[2m:[0m control loop running [3mjoints[0m[2m=[0m15 [3mhz[0m[2m=[0m50.0 [3mdriving[0m[2m=[0mfalse
+[2m2026-11-22T02:30:18.607343Z[0m [33m WARN[0m [2mrobotd::sound[0m[2m:[0m no voice bank — sounds are skipped (run `sounds ensure-bank`) [3mbank[0m[2m=[0m/var/lib/robot/sounds
+[2m2026-11-22T02:30:18.636458Z[0m [32m INFO[0m [2mrobotd[0m[2m:[0m shutting down
+[2m2026-11-22T02:30:18.639875Z[0m [32m INFO[0m [2mrobotd[0m[2m:[0m control loop stopped

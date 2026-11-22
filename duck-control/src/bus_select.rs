@@ -137,6 +137,13 @@ impl RobotIo for AnyBus {
         each!(self, io => io.slow_sensors())
     }
 
+    fn servo_maintenance(
+        &mut self,
+        command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>> {
+        each!(self, io => io.servo_maintenance(command))
+    }
+
     fn imu_stale(&self) -> ImuStale {
         each!(self, io => io.imu_stale())
     }

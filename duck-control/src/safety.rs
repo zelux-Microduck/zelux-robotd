@@ -138,6 +138,16 @@ impl<T: RobotIo> Safety<T> {
         self.io.slow_sensors()
     }
 
+    /// Execute a leased Studio command from the control thread. This intentionally preserves
+    /// the single-owner invariant: no IPC caller receives or borrows the underlying bus handle.
+    pub fn servo_maintenance(
+        &mut self,
+        command: &duck_ipc_proto::ServoSessionCommand,
+    ) -> Result<Vec<u8>, IoError> {
+        crate::io::validate_servo_maintenance(command)?;
+        self.io.servo_maintenance(command)
+    }
+
     pub fn imu_stale(&self) -> crate::io::ImuStale {
         self.io.imu_stale()
     }

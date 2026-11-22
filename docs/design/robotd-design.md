@@ -31,6 +31,9 @@ loop without ever being able to block it.
 
 ### 1.1 The bus, and who owns the port
 
+Studio servo calibration is brokered through `robotd` IPC; the Device Agent must not open the
+servo UART. See the [Studio servo-session contract](servo-studio-session.md).
+
 The fifteen servos share one UART. In the default configuration, `robotd` does not address an
 IMU on that UART; it reads orientation from the device-driver process. The old board can still
 be attached to the UART when `bus.imu.source = "embedded"` is explicitly selected:
