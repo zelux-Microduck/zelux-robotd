@@ -364,7 +364,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v36: servo-session status and begin results identify the active bus protocol.
 /// v37: servo register writes carry an explicit confirmation field.
 /// v38: servo begin explicitly confirms physical support for pre-home maintenance.
-pub const API_VERSION: u32 = 38;
+pub const API_VERSION: u32 = 39;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -3325,6 +3325,14 @@ pub struct ImuRestartParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServoSessionCommand {
+    /// HD-1910 offset compare-and-set. Torque must already be off.
+    SetOffset {
+        servo_id: u8,
+        expected_offset: i16,
+        offset: i16,
+        expected_position: Option<u16>,
+        confirmed: bool,
+    },
     Snapshot,
     ReadRegister {
         servo_id: u8,
@@ -6465,5 +6473,19 @@ mod tests {
             serde_json::from_str::<HelloResult>(&line).unwrap(),
             released
         );
+    }
+}
+
+#[cfg(test)]
+mod servo_merge_v39_tests {
+    use super::*;
+    #[test]
+    fn center_command_requires_confirmation_field() {
+        let mut value = serde_json::json!({"op":"set_offset", "servo_id":20, "expected_offset":0,
+            "offset":-12, "expected_position":2060});
+        assert!(serde_json::from_value::<ServoSessionCommand>(value.clone()).is_err());
+        value["confirmed"] = serde_json::json!(true);
+        let command = serde_json::from_value::<ServoSessionCommand>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(command).unwrap(), value);
     }
 }

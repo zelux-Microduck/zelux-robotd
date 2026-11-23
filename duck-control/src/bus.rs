@@ -468,6 +468,9 @@ impl RobotIo for DynamixelIo {
             }
         }
         match command {
+            Command::SetOffset { .. } => Err(IoError::Bus(
+                "HD-1910 center calibration is unavailable on Dynamixel".into(),
+            )),
             Command::Snapshot => {
                 let blocks = self
                     .controller
