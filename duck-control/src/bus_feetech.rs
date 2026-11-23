@@ -40,6 +40,43 @@ use crate::model::{
 /// What `rustypot` returns. Its own alias is private, so it is spelled out here.
 type RpResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// HD-1910 register 31: field evidence confirms bit15 sign, magnitude <=2047.
+/// Other STS models need a separately verified codec; do not generalize this profile.
+fn decode_studio_offset(raw: u16) -> Result<i16> {
+    if raw & !0x87ff != 0 {
+        return Err(IoError::Bus(format!(
+            "invalid HD-1910 offset encoding: {raw:#06x}; expected bit15 sign and magnitude <=2047"
+        )));
+    }
+    Ok(if raw & 0x8000 != 0 {
+        -((raw & 0x07ff) as i16)
+    } else {
+        raw as i16
+    })
+}
+
+fn encode_studio_offset(offset: i16) -> Result<u16> {
+    if offset.unsigned_abs() > 2047 {
+        return Err(IoError::Bus("STS offset must be within -2047..2047".into()));
+    }
+    Ok(offset.unsigned_abs() | if offset < 0 { 0x8000 } else { 0 })
+}
+
+/// present = (encoder - offset) mod 4096. No software model direction here.
+fn studio_center_offset(offset: i16, position: u16) -> Result<i16> {
+    encode_studio_offset(offset)?;
+    if position > 4095 {
+        return Err(IoError::Bus("invalid STS center position".into()));
+    }
+    let result = (i32::from(offset) + i32::from(position) - 2048 + 2048).rem_euclid(4096) - 2048;
+    if result == -2048 {
+        return Err(IoError::Bus(
+            "unrepresentable STS half-turn center offset".into(),
+        ));
+    }
+    Ok(result as i16)
+}
+
 /// Start of the feedback block: `present_position` (56, 2) · `present_speed` (58, 2) ·
 /// `present_load` (60, 2) · `present_voltage` (62) · `present_temperature` (63) · async-write
 /// flag (64) · `status` (65) · `moving` (66) · goal readback (67, 2) · `present_current` (69, 2).
@@ -178,7 +215,15 @@ impl FeetechIo {
         command: &duck_ipc_proto::ServoSessionCommand,
     ) -> Result<Vec<u8>> {
         use duck_ipc_proto::ServoSessionCommand as Command;
+        crate::io::validate_servo_maintenance(command)?;
         match command {
+            Command::SetOffset {
+                servo_id,
+                expected_offset,
+                offset,
+                expected_position,
+                ..
+            } => self.studio_set_offset(*servo_id, *expected_offset, *offset, *expected_position),
             Command::Snapshot => {
                 let blocks = self
                     .controller
@@ -201,7 +246,7 @@ impl FeetechIo {
                 }
                 serde_json::to_vec(&serde_json::json!({
                     "online": blocks.len(), "ids": JOINT_IDS,
-                    "items": JOINT_IDS.iter().zip(blocks).zip(torques).map(|((&id, raw), torque)| serde_json::json!({"id": id, "raw": raw, "torque": torque[0] != 0})).collect::<Vec<_>>()
+                    "items": JOINT_IDS.iter().zip(blocks).zip(torques).enumerate().map(|(index, ((&id, raw), torque))| serde_json::json!({"id": id, "model_direction": self.config.directions[index], "raw": raw, "torque": torque[0] != 0})).collect::<Vec<_>>()
                 })).map_err(|e| IoError::Bus(format!("encode servo snapshot: {e}")))
             }
             Command::ReadRegister {
@@ -229,15 +274,46 @@ impl FeetechIo {
             } => {
                 validate_studio_id(*servo_id)?;
                 validate_studio_write_range(*address, data, *eeprom)?;
-                self.controller
-                    .write_raw_data(*servo_id, *address, data.clone())
-                    .map_err(|e| {
-                        IoError::Bus(format!("write servo {servo_id} register {address}: {e}"))
+                if *eeprom {
+                    let torque = self
+                        .controller
+                        .read_raw_data(*servo_id, 40, 1)
+                        .map_err(|e| {
+                            IoError::Bus(format!("read torque before EEPROM write: {e}"))
+                        })?;
+                    if torque.as_slice() != [0] {
+                        return Err(IoError::Bus(
+                            "EEPROM writes require explicit torque off".into(),
+                        ));
+                    }
+                    self.with_eeprom_unlocked(*servo_id, |controller| {
+                        controller.write_raw_data(*servo_id, *address, data.clone())
                     })?;
+                } else {
+                    self.controller
+                        .write_raw_data(*servo_id, *address, data.clone())
+                        .map_err(|e| {
+                            IoError::Bus(format!("write servo {servo_id} register {address}: {e}"))
+                        })?;
+                }
                 Ok(b"ok".to_vec())
             }
             Command::SetTorque { on, servo_ids } => {
                 let ids = studio_ids(servo_ids)?;
+                if *on {
+                    let positions = self
+                        .controller
+                        .sync_read_raw_data(&ids, 56, 2)
+                        .map_err(|e| IoError::Bus(format!("read torque-on hold positions: {e}")))?;
+                    if positions.len() != ids.len() || positions.iter().any(|p| p.len() != 2) {
+                        return Err(IoError::Bus(
+                            "cannot enable torque without fresh hold positions".into(),
+                        ));
+                    }
+                    self.controller
+                        .sync_write_raw_data(&ids, 42, &positions)
+                        .map_err(|e| IoError::Bus(format!("set torque-on hold positions: {e}")))?;
+                }
                 let data = vec![vec![u8::from(*on)]; ids.len()];
                 self.controller
                     .sync_write_raw_data(&ids, 40, &data)
@@ -260,16 +336,98 @@ impl FeetechIo {
                         ));
                     }
                     ids.push(goal.servo_id);
-                    let mut bytes = goal.position.to_le_bytes().to_vec();
-                    bytes.extend_from_slice(&goal.speed.to_le_bytes());
-                    data.push(bytes);
+                    data.push(studio_goal_bytes(goal.position, goal.speed));
                 }
                 self.controller
-                    .sync_write_raw_data(&ids, 41, &data)
+                    .sync_write_raw_data(&ids, 42, &data)
                     .map_err(|e| IoError::Bus(format!("write Studio servo goals: {e}")))?;
                 Ok(b"ok".to_vec())
             }
         }
+    }
+
+    fn studio_set_offset(
+        &mut self,
+        id: u8,
+        expected: i16,
+        offset: i16,
+        position: Option<u16>,
+    ) -> Result<Vec<u8>> {
+        validate_studio_id(id)?;
+        let read = |controller: &mut Sts3215Controller, address, length| {
+            controller
+                .read_raw_data(id, address, length)
+                .map_err(|e| IoError::Bus(format!("read center register {address}: {e}")))
+        };
+        let torque = read(&mut self.controller, 40, 1)?;
+        let old = read(&mut self.controller, 31, 2)?;
+        let present = read(&mut self.controller, 56, 4)?;
+        if torque.as_slice() != [0] || old.len() != 2 || present.len() != 4 {
+            return Err(IoError::Bus(
+                "center calibration requires torque off and valid feedback".into(),
+            ));
+        }
+        let raw = u16::from_le_bytes([old[0], old[1]]);
+        let decoded = decode_studio_offset(raw)?;
+        let current_position = u16::from_le_bytes([present[0], present[1]]);
+        let speed = u16::from_le_bytes([present[2], present[3]]) & 0x7fff;
+        if decoded != expected
+            || speed > 5
+            || position.is_some_and(|p| current_position.abs_diff(p) > 2)
+        {
+            return Err(IoError::Bus(
+                "center preview is stale or servo is moving; refresh before writing".into(),
+            ));
+        }
+        if let Some(preview) = position {
+            let calculated = studio_center_offset(expected, preview)?;
+            if offset != calculated {
+                return Err(IoError::Bus(format!(
+                    "center offset calculation mismatch: expected {calculated}, got {offset}; update Agent and servo driver"
+                )));
+            }
+        }
+        let new = encode_studio_offset(offset)?.to_le_bytes().to_vec();
+        self.with_eeprom_unlocked(id, |controller| {
+            let operation: RpResult<()> = (|| {
+                controller.write_raw_data(id, 31, new.clone())?;
+                std::thread::sleep(EEPROM_SETTLE);
+                let actual = controller.read_raw_data(id, 31, 2)?;
+                if actual != new {
+                    return Err(std::io::Error::other("offset readback mismatch").into());
+                }
+                if position.is_some() {
+                    let after = controller.read_raw_data(id, 56, 2)?;
+                    if after.len() != 2
+                        || u16::from_le_bytes([after[0], after[1]]).abs_diff(2048) > 2
+                    {
+                        return Err(
+                            std::io::Error::other(format!(
+                                "center position readback mismatch: before={current_position}, offset_before={expected}, offset_requested={offset}, position_after={after:?}, expected=2048"
+                            )).into()
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = operation {
+                let rollback = controller
+                    .write_raw_data(id, 31, old.clone())
+                    .and_then(|_| controller.read_raw_data(id, 31, 2));
+                return Err(std::io::Error::other(format!(
+                    "{error}; rollback: {}",
+                    match rollback {
+                        Ok(value) if value == old => "verified".to_string(),
+                        Ok(_) => "READBACK MISMATCH; inspect hardware".to_string(),
+                        Err(e) => format!("FAILED: {e}"),
+                    }
+                ))
+                .into());
+            }
+            Ok(())
+        })?;
+        serde_json::to_vec(&serde_json::json!({"offset_before": expected, "offset_after": offset}))
+            .map_err(|e| IoError::Bus(format!("encode center result: {e}")))
     }
 
     pub fn open(port: &str, config: FeetechConfig) -> Result<Self> {
@@ -645,24 +803,33 @@ fn scale_gain(kp: u16, p_scale: f64) -> u8 {
     (f64::from(kp) * p_scale).round().clamp(1.0, 254.0) as u8
 }
 
+fn studio_goal_bytes(position: u16, speed: u16) -> Vec<u8> {
+    [
+        position.to_le_bytes(),
+        0u16.to_le_bytes(),
+        speed.to_le_bytes(),
+    ]
+    .concat()
+}
+
 fn validate_studio_write_range(address: u8, data: &[u8], eeprom: bool) -> Result<()> {
-    const WRITABLE: &[u8] = &[
-        5, 6, 8, 9, 11, 18, 19, 21, 22, 23, 24, 26, 27, 31, 33, 34, 35, 36, 37, 38, 39, 40, 42, 44,
-        46, 48, 55, 85,
-    ];
-    const EEPROM: &[u8] = &[
-        5, 6, 8, 9, 11, 18, 19, 21, 22, 23, 24, 26, 27, 31, 33, 34, 35, 36, 37, 38, 39, 42, 44, 46,
-        48, 55, 85,
-    ];
-    if !WRITABLE.contains(&address) || !(1..=4).contains(&data.len()) {
+    // Width is part of the register contract: a write may not cross into a neighbor.
+    let width = match address {
+        9 | 11 | 16 | 24 | 31 | 42 | 44 | 46 | 48 => 2,
+        5 | 6 | 8 | 18 | 19 | 21 | 22 | 23 | 26 | 27 | 33 | 40 | 41 | 50 | 51 => 1,
+        _ => {
+            return Err(IoError::Bus(format!(
+                "servo register {address} is not writable from Studio"
+            )));
+        }
+    };
+    if data.len() != width || eeprom != (address < 40) {
         return Err(IoError::Bus(format!(
-            "servo register {address} or payload length is not allowed"
+            "Feetech register {address} width or EEPROM marker is invalid"
         )));
     }
-    if EEPROM.contains(&address) != eeprom || usize::from(address) + data.len() > 128 {
-        return Err(IoError::Bus(format!(
-            "Feetech EEPROM flag or register range is invalid at {address}"
-        )));
+    if address == 31 {
+        decode_studio_offset(u16::from_le_bytes([data[0], data[1]]))?;
     }
     Ok(())
 }
@@ -834,7 +1001,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn studio_offset_codec_and_center_use_register_semantics() {
+        assert_eq!(encode_studio_offset(-100).unwrap(), 0x8064);
+        assert_eq!(decode_studio_offset(0x8064).unwrap(), -100);
+        assert!(decode_studio_offset(0x0864).is_err());
+        assert_eq!(decode_studio_offset(0x8063).unwrap(), -99);
+        let offset_24 = studio_center_offset(46, 1956).unwrap();
+        assert_eq!(offset_24, -46);
+        assert_eq!(encode_studio_offset(offset_24).unwrap(), 0x802e);
+        assert_eq!(
+            (1956_i32 + 46 - i32::from(offset_24)).rem_euclid(4096),
+            2048
+        );
+        // The rejected bit11 packet explains the reported readback exactly.
+        assert_eq!((1956_i32 + 46 - 0x082e).rem_euclid(4096), 4004);
+        assert!(encode_studio_offset(-2048).is_err());
+        assert_eq!(studio_center_offset(0, 2173).unwrap(), 125);
+        assert_eq!(studio_center_offset(0, 1923).unwrap(), -125);
+        for old in [-2047, -100, 0, 100, 2047] {
+            for position in [0, 1, 1923, 2048, 2173, 4095] {
+                if let Ok(new) = studio_center_offset(old, position) {
+                    assert_eq!(
+                        (i32::from(position) + i32::from(old) - i32::from(new)).rem_euclid(4096),
+                        2048
+                    );
+                }
+            }
+        }
+        assert!(studio_center_offset(0, 0).is_err());
+    }
+
+    #[test]
     fn studio_write_allowlist_enforces_eeprom_marker_and_bounds() {
+        assert!(validate_studio_write_range(41, &[10], false).is_ok());
+        assert!(validate_studio_write_range(42, &[0, 8], false).is_ok());
+        assert!(validate_studio_write_range(46, &[200, 0], false).is_ok());
+        assert!(validate_studio_write_range(48, &[0, 0], false).is_ok());
+        assert!(validate_studio_write_range(50, &[5], false).is_ok());
+        assert!(validate_studio_write_range(31, &[0], true).is_err());
+        assert!(validate_studio_write_range(40, &[0, 1], false).is_err());
+        assert!(validate_studio_write_range(55, &[0], false).is_err());
+        assert!(validate_studio_write_range(25, &[0], true).is_err());
+        assert_eq!(studio_goal_bytes(2048, 200), vec![0, 8, 0, 0, 200, 0]);
         assert!(validate_studio_write_range(31, &[0, 0], true).is_ok());
         assert!(validate_studio_write_range(31, &[0, 0], false).is_err());
         assert!(validate_studio_write_range(40, &[0], false).is_ok());

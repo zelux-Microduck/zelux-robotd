@@ -1,6 +1,27 @@
 # Studio servo sessions and robotd bus ownership
 
-当前阶段：Linux 自动化验证、ARM 候选构建与镜像版本锁更新完成，未部署；详见 [API v38 阶段报告](../test-results/servo-session-v38-20261122/README.md)。
+## HD-1910 中位偏移编码（2026-11-23 实测更正）
+
+当前 HD-1910 固件的 register 31 使用 bit15 符号、绝对值不超过 2047；不能套用其他 STS 型号的 bit11 定义。中位换算保持 present=(encoder-offset) mod 4096，因此 new_offset=old_offset+present-2048，取合法单圈代表值，不能表示的半圈边界拒绝。软件模型方向不参与原始寄存器换算。
+
+现场证据：24 号原位置 1956、原偏移 +46；误把 -46 写成 0x082e 后读回 4004，正好等于 (1956+46-2094) mod 4096。正确编码为 0x802e；10 号 0x8063 解码为 -99。Agent 内置适配、独立驱动和 robotd 维护路径统一按此型号定义，其他型号必须独立验证。
+
+写入仍要求有效维护租约、卸力、静止及偏移/位置比较，保持 EEPROM 锁和写后读回/失败回滚。恢复先验证整批文件与硬件状态，当前值已等于备份则不写，成功后归档原备份再清除活动记录。不自动转换未知寄存器数据。详细事故过程见 [中位读回修复记录](servo-center-readback-fix-20261123.md)。
+
+
+当前阶段：API v39 功能合入与 ARM 候选构建完成，未部署；见 [本轮构建与验收记录](../test-results/servo-merge-v39-20261123/README.md)。
+
+## 2026-11-23：HD-1910 中位校准与滑块合入（API v39）
+
+既有连接绑定的维护会话保持不变，不新增全局调试路由。新增受限 command.op=set_offset，字段为 servo_id、expected_offset、offset、expected_position（可为 null）和必须显式提供的 confirmed。偏移限制 -2047..2047。仅 Feetech HD-1910 维护后端实现；Dynamixel 明确拒绝该型号专用操作。
+
+执行前必须已有本客户端维护会话和新鲜采样；总线线程进一步确认扭矩已关闭、偏移等于 expected_offset、速度足够低；非空 expected_position 需与当前位置相符。解锁、写入、偏移回读、中心位置回读、失败回滚及重新上锁均在总线所有者中完成。不自动加力。空 expected_position 用于确认后的原偏移恢复，不执行中心位置2048断言。
+
+滑块复用 sync_goals；Feetech 从42写 position/time/speed六字节，速度位于46。显式开启扭矩前以最新位置设定保持目标。快照增加逐关节 model_direction，来源为主控方向配置；不以固定负号推导所有型号。
+
+Agent 在任何中心写入前持久保存备份；连续成功校准合并备份且保留首次偏移，失败保留恢复依据并阻止覆盖。restore 需再次确认并保持卸力。EEPROM 泛化写入保留 confirmed 校验、型号宽度/持久性校验和卸力前提。寄存器锁不开放为任意用户写入口。
+
+此能力要求配套 API39 robotd/robotctl、Agent1.7.0、驱动1.5.0、Studio1.4.0。旧会话形状保留；缺失新操作/方向数据必须明确拒绝，不能回退抢 UART。
 
 ## 2026-11-22：首次未归位维护入口修复（API v38）
 

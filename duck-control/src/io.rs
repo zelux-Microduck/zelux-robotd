@@ -13,6 +13,25 @@ use crate::model::NUM_JOINTS;
 
 /// Validate common Studio servo write safety before delegating to a bus backend.
 pub fn validate_servo_maintenance(command: &duck_ipc_proto::ServoSessionCommand) -> Result<()> {
+    if let duck_ipc_proto::ServoSessionCommand::SetOffset {
+        expected_offset,
+        offset,
+        expected_position,
+        confirmed,
+        ..
+    } = command
+    {
+        if !confirmed
+            || expected_offset.unsigned_abs() > 2047
+            || offset.unsigned_abs() > 2047
+            || expected_position.is_some_and(|position| position > 4095)
+        {
+            return Err(IoError::Bus(
+                "offset change requires confirmation and bounded HD-1910 values".into(),
+            ));
+        }
+        return Ok(());
+    }
     use duck_ipc_proto::ServoSessionCommand::WriteRegister;
     let WriteRegister {
         address,
@@ -422,5 +441,25 @@ mod tests {
         io.fail_next_read = true;
         assert!(io.read().is_err());
         assert!(io.read().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod servo_center_validation_tests {
+    use super::*;
+    #[test]
+    fn center_requires_confirmation_and_bounded_values() {
+        let command =
+            |confirmed, offset, expected_position| duck_ipc_proto::ServoSessionCommand::SetOffset {
+                servo_id: 20,
+                expected_offset: 0,
+                offset,
+                expected_position,
+                confirmed,
+            };
+        assert!(validate_servo_maintenance(&command(true, -12, Some(2060))).is_ok());
+        assert!(validate_servo_maintenance(&command(false, -12, Some(2060))).is_err());
+        assert!(validate_servo_maintenance(&command(true, 2048, None)).is_err());
+        assert!(validate_servo_maintenance(&command(true, 0, Some(4096))).is_err());
     }
 }
