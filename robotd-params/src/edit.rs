@@ -580,6 +580,45 @@ pub fn select_imu_model(path: &Path, model: crate::ImuModel, expected: &str) -> 
     document.write_through(&guard, &document.doc.to_string())
 }
 
+/// Save exactly one servo direction under the shared lock, rejecting stale editors.
+pub fn set_servo_direction(
+    path: &Path,
+    index: usize,
+    direction: i8,
+    expected: &[i8],
+) -> Result<(), String> {
+    if index >= 15 || !matches!(direction, -1 | 1) {
+        return Err("invalid joint index or software direction".into());
+    }
+    let guard = lock(path)?;
+    let mut document = Model::load(path)?;
+    let params = Params::load(path, false).map_err(|e| e.to_string())?;
+    if params.bus.protocol != crate::BusProtocol::FeetechSts {
+        return Err("software direction configuration requires feetech-sts".into());
+    }
+    let mut directions = params.bus.feetech.directions;
+    if directions.len() != 15 || directions.iter().any(|d| !matches!(d, -1 | 1)) {
+        return Err("invalid saved direction list".into());
+    }
+    if directions != expected {
+        return Err("servo directions changed; refresh before saving".into());
+    }
+    directions[index] = direction;
+    let bus = document.doc.entry("bus").or_insert(toml_edit::table());
+    let feetech = bus
+        .as_table_mut()
+        .ok_or("bus is not a table")?
+        .entry("feetech")
+        .or_insert(toml_edit::table());
+    let feetech = feetech.as_table_mut().ok_or("bus.feetech is not a table")?;
+    let mut values = toml_edit::Array::new();
+    for direction in directions {
+        values.push(i64::from(direction));
+    }
+    feetech["directions"] = toml_edit::value(values);
+    document.write_through(&guard, &document.doc.to_string())
+}
+
 /// Save a guided sensor-to-body alignment correction under the shared robotd config lock.
 pub fn set_imu_mount_correction(
     path: &Path,
@@ -778,6 +817,41 @@ mod tests {
     /// The shipped example, which is real config with real comments — the thing edits must
     /// not destroy.
     const SHIPPED: &str = include_str!("../../deploy/robotd.toml");
+
+    #[test]
+    fn software_direction_is_cas_and_preserves_other_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        std::fs::write(&path, "# preserve this comment\n[bus]\nprotocol = \"feetech-sts\"\n[bus.feetech]\np_scale = 0.2\n").unwrap();
+        let expected = vec![1; 15];
+        set_servo_direction(&path, 5, -1, &expected).unwrap();
+        let saved = Params::load(&path, true).unwrap();
+        assert_eq!(saved.bus.feetech.directions[5], -1);
+        assert_eq!(
+            saved
+                .bus
+                .feetech
+                .directions
+                .iter()
+                .filter(|&&d| d == -1)
+                .count(),
+            1
+        );
+        assert_eq!(saved.bus.feetech.p_scale, 0.2);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("# preserve this comment")
+        );
+        let before = std::fs::read(&path).unwrap();
+        assert!(set_servo_direction(&path, 6, -1, &expected).is_err());
+        assert!(set_servo_direction(&path, 15, -1, &saved.bus.feetech.directions).is_err());
+        assert!(set_servo_direction(&path, 6, 0, &saved.bus.feetech.directions).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        set_servo_direction(&path, 6, -1, &saved.bus.feetech.directions).unwrap();
+        let saved = Params::load(&path, true).unwrap();
+        assert_eq!(&saved.bus.feetech.directions[5..7], &[-1, -1]);
+    }
 
     fn model(text: &str) -> Model {
         Model::from_text(Path::new("/test/robotd.toml"), text).expect("parses")

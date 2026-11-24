@@ -779,6 +779,7 @@ impl Server {
             Call::RobotSafeToRestart
             | Call::RobotHealth
             | Call::RobotConfigureImu(_)
+            | Call::RobotServoDirections(_)
             | Call::RobotRestartImu(_)
             | Call::RobotServoSession(_)
             | Call::RobotModelApi

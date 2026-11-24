@@ -285,6 +285,8 @@ fn permits(call: &proto::Call) -> bool {
         | RobotModelApi
         | RobotRemoteSessionActive
         | RobotConfigureImu(_)
+        | RobotServoDirections(_)
+        | RobotServoSession(_)
         | RobotRestartImu(_) => false,
 
         // ── refused: this transport does not authenticate ────────────────────

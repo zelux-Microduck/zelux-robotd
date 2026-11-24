@@ -661,6 +661,8 @@ struct RobotState {
     /// to write, because `padd` re-reads `[pad]` from the file every second — a binding held only
     /// in memory would be reverted before anybody let go of the phone.
     config_path: PathBuf,
+    servo_directions: Vec<i8>,
+    servo_protocol: params::BusProtocol,
     /// Whether this robot can make a sound at all: audio enabled, and a bank with wavs in
     /// it. Same job as the `policy_*` fields above — false is "this robot cannot do that",
     /// which is what lets `dispatch` refuse a `robot.sound` with a reason instead of
@@ -769,6 +771,8 @@ impl RobotState {
         Self {
             started: Instant::now(),
             imu_runtime: imu_runtime_identity(params, config_path),
+            servo_directions: params.bus.feetech.directions.clone(),
+            servo_protocol: params.bus.protocol,
             imu_simulated: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
             missed: AtomicU64::new(0),
@@ -4529,8 +4533,168 @@ fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
     }
 }
 
-/// Handle Studio's persistent IMU edits here, under robotd's existing write permissions.
+/// Handle persistent servo software directions, without changing an active control loop.
 /// The Agent deliberately has a read-only filesystem view of /etc/robot.
+fn servo_directions_request(
+    p: &proto::ServoDirectionsParams,
+    state: &RobotState,
+) -> serde_json::Value {
+    use proto::ServoDirectionsParams;
+    const IDS: [u8; 15] = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14];
+    let refused = |reason: String| serde_json::json!({"accepted": false, "reason": reason});
+    let parsed = match params::Params::load(&state.config_path, false) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return refused(format!(
+                "cannot read servo direction configuration: {error}"
+            ));
+        }
+    };
+    if parsed.bus.protocol != params::BusProtocol::FeetechSts
+        || state.servo_protocol != params::BusProtocol::FeetechSts
+    {
+        return refused("software direction configuration requires feetech-sts".into());
+    }
+    if parsed.bus.feetech.directions.len() != IDS.len()
+        || parsed
+            .bus
+            .feetech
+            .directions
+            .iter()
+            .any(|direction| !matches!(direction, -1 | 1))
+    {
+        return refused("invalid saved software directions".into());
+    }
+    if !matches!(p, ServoDirectionsParams::Status {}) && state.imu_simulated.load(Ordering::Relaxed)
+    {
+        return refused("simulated robotd cannot modify hardware configuration".into());
+    }
+    match p {
+        ServoDirectionsParams::Status {} => {}
+        ServoDirectionsParams::Save {
+            servo_id,
+            direction,
+            expected,
+            confirmed,
+        } => {
+            if !confirmed {
+                return refused("operator confirmation is required".into());
+            }
+            let Some(index) = IDS.iter().position(|id| id == servo_id) else {
+                return refused("unknown servo ID".into());
+            };
+            if let Err(reason) =
+                params::edit::set_servo_direction(&state.config_path, index, *direction, expected)
+            {
+                return refused(reason);
+            }
+        }
+        ServoDirectionsParams::Restart {
+            expected,
+            confirmed,
+        } => {
+            if !confirmed {
+                return refused("operator confirmation is required".into());
+            }
+            if &parsed.bus.feetech.directions != expected {
+                return refused("servo directions changed; refresh before restarting".into());
+            }
+            if parsed.bus.feetech.directions == state.servo_directions {
+                return refused("no pending servo directions to apply".into());
+            }
+            let safe = state.safe_to_restart();
+            if !safe.safe {
+                return refused(
+                    safe.reason
+                        .unwrap_or_else(|| "robotd is not safe to restart".into()),
+                );
+            }
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                if let Err(error) = std::process::Command::new("systemctl")
+                    .args(["--no-block", "restart", "robotd.service"])
+                    .status()
+                    .and_then(|status| {
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other("systemd refused robotd restart"))
+                        }
+                    })
+                {
+                    tracing::error!(%error, "cannot restart robotd to apply servo directions");
+                }
+            });
+            return serde_json::json!({"accepted": true, "restart_requested": true});
+        }
+    }
+    let saved = match params::Params::load(&state.config_path, false) {
+        Ok(parsed) => parsed.bus.feetech.directions,
+        Err(error) => return refused(format!("cannot confirm saved servo directions: {error}")),
+    };
+    serde_json::json!({"accepted": true, "schema": "zelux.servo-directions/v1",
+        "ids": IDS, "saved": saved, "runtime": state.servo_directions,
+        "pending_restart": saved != state.servo_directions})
+}
+
+#[cfg(test)]
+mod servo_direction_tests {
+    use super::*;
+    #[test]
+    fn saves_correct_id_without_live_direction_change_and_refuses_stale_or_unsafe_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        std::fs::write(&path, "[bus]\nprotocol = \"feetech-sts\"\n").unwrap();
+        let params = Params::load(&path, true).unwrap();
+        let state = RobotState::new(&params, &path, false, false);
+        let status = servo_directions_request(&proto::ServoDirectionsParams::Status {}, &state);
+        assert_eq!(status["pending_restart"], false);
+        for (id, direction, confirmed) in [(30, -1, false), (99, -1, true), (30, 0, true)] {
+            let result = servo_directions_request(
+                &proto::ServoDirectionsParams::Save {
+                    servo_id: id,
+                    direction,
+                    expected: vec![1; 15],
+                    confirmed,
+                },
+                &state,
+            );
+            assert_eq!(result["accepted"], false);
+        }
+        let saved = servo_directions_request(
+            &proto::ServoDirectionsParams::Save {
+                servo_id: 30,
+                direction: -1,
+                expected: vec![1; 15],
+                confirmed: true,
+            },
+            &state,
+        );
+        assert_eq!(saved["accepted"], true);
+        assert_eq!(saved["pending_restart"], true);
+        assert_eq!(saved["runtime"][5], 1);
+        assert_eq!(saved["saved"][5], -1);
+        assert_eq!(saved["saved"][6], 1);
+        let restarted = RobotState::new(&Params::load(&path, true).unwrap(), &path, false, false);
+        let status = servo_directions_request(&proto::ServoDirectionsParams::Status {}, &restarted);
+        assert_eq!(status["pending_restart"], false);
+        let stale = proto::ServoDirectionsParams::Restart {
+            expected: vec![1; 15],
+            confirmed: true,
+        };
+        assert_eq!(servo_directions_request(&stale, &state)["accepted"], false);
+        state.servo_session_active.store(true, Ordering::Release);
+        let expected = Params::load(&path, true).unwrap().bus.feetech.directions;
+        let busy = proto::ServoDirectionsParams::Restart {
+            expected,
+            confirmed: true,
+        };
+        assert_eq!(servo_directions_request(&busy, &state)["accepted"], false);
+        state.imu_simulated.store(true, Ordering::Relaxed);
+        assert_eq!(servo_directions_request(&busy, &state)["accepted"], false);
+    }
+}
+
 fn configure_imu_request(p: &proto::ImuConfigParams, state: &RobotState) -> serde_json::Value {
     if state.imu_simulated.load(Ordering::Relaxed) {
         return serde_json::json!({"accepted": false, "reason": "simulated robotd cannot edit hardware IMU configuration"});
@@ -5365,6 +5529,9 @@ fn dispatch_with_peer(
         proto::Call::RobotConfigureImu(params) => {
             let result = configure_imu_request(params, state);
             proto::Response::ok(Some(id), &result)
+        }
+        proto::Call::RobotServoDirections(params) => {
+            proto::Response::ok(Some(id), &servo_directions_request(params, state))
         }
         proto::Call::RobotRestartImu(params) => {
             let result = restart_imu_request(params, state);
