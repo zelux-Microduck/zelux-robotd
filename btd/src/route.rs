@@ -230,6 +230,8 @@ fn permits(call: &proto::Call) -> bool {
         | RobotModelApi
         | RobotRemoteSessionActive
         | RobotConfigureImu(_)
+        | RobotServoDirections(_)
+        | RobotServoSession(_)
         | RobotRestartImu(_) => false,
 
         // Teleop. **Never over BLE**, which is what §4.1 means by a subset: BLE is too slow and

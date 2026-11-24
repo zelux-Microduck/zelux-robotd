@@ -1,5 +1,31 @@
 # Studio servo sessions and robotd bus ownership
 
+## 2026-11-24：逐舵机软件方向配置（API v40）
+
+Studio 每颗舵机卡片增加“配置方向”，页面顶部提供“应用软件方向”。配置方向是机体关节坐标与舵机刻度的符号约定，不是舵机相位寄存器，也不改变中位偏移。当前仅对已验证的 feetech-sts 后端开放，不推测其他型号的实现。
+
+方向唯一真源为 robotd.toml 的 bus.feetech.directions。顺序固定为左腿 20–24、头颈 30–34、右腿 10–14，按明确 ID 映射编辑，不能用 Studio 的右腿优先列表下标直接写入。每次只改一颗，其他方向、p_scale、IMU 和未知配置保持不变。
+
+新增 robot.servoDirections，公共类型定义在 duck-ipc-proto：
+
+- action=status：返回 schema=zelux.servo-directions/v1、ids、saved、runtime、pending_restart。
+- action=save：需要 servo_id、direction（+1/-1）、expected（上次读取的完整 saved 列表）、confirmed=true。持有现有配置文件锁，比较 expected 后原子保存；不热切换方向，不执行总线写入。
+- action=restart：需要 expected 和 confirmed=true。拒绝陈旧配置、无待应用配置、模拟运行、维护会话未退出或不符合现有安全重启条件的请求。仅能请求固定的 robotd.service 重启，不接受服务名、命令或目标路径。
+
+Agent 的 servo.direction 只校验并转发到 robotd IPC，不打开串口、不写 /etc/robot、不维护第二套有效方向。旧 servo_calib.json 草稿中的 direction 不再作为界面“当前生效方向”；只有主控逐关节 model_direction 可显示为运行方向。
+
+BLE 与媒体远程路由明确拒绝方向管理和连接绑定的维护会话。本轮同时补齐旧维护会话在这两个穷尽匹配表中缺失的拒绝项，不扩大已有远程控制权限。
+
+启动时冻结 runtime 方向，saved 与 runtime 分别展示。保存成功不代表已生效；请求重启成功不代表服务已恢复。用户须在恢复连接后重新打开配置核对两者一致。保存后若改回运行方向，pending_restart 会清除，无需重启。
+
+现有双向换算保持不变：robotd 将原始刻度转换成关节弧度，控制目标使用逆变换。Studio 收到 robot.state.joints 时直接显示，绝不重复乘方向；维护刻度回退路径仅乘一次 model_direction。原始 0–4095 刻度滑块仍然表达硬件刻度，不伪装成关节弧度滑块。
+
+本次不自动反转 30/31，也不改其他设备的已保存配置。用户确认实际安装后分别选择方向、保存，再固定支撑机体并显式应用。不能仅为修饰三维模型而盲目更改腿部控制方向。
+
+部署需要配套 API v40 robotd（同包重建 robotctl）、Device Agent 和 Studio。独立舵机驱动继续消费主控快照，无需新建总线节点。旧主控缺少此方法时明确提示升级，不回退直接抢占 UART。本轮未自动部署到机器人。
+
+测试步骤见 [软件方向验收](../test-plan/servo-software-direction-v40.md)。
+
 ## HD-1910 中位偏移编码（2026-11-23 实测更正）
 
 当前 HD-1910 固件的 register 31 使用 bit15 符号、绝对值不超过 2047；不能套用其他 STS 型号的 bit11 定义。中位换算保持 present=(encoder-offset) mod 4096，因此 new_offset=old_offset+present-2048，取合法单圈代表值，不能表示的半圈边界拒绝。软件模型方向不参与原始寄存器换算。
@@ -9,7 +35,7 @@
 写入仍要求有效维护租约、卸力、静止及偏移/位置比较，保持 EEPROM 锁和写后读回/失败回滚。恢复先验证整批文件与硬件状态，当前值已等于备份则不写，成功后归档原备份再清除活动记录。不自动转换未知寄存器数据。详细事故过程见 [中位读回修复记录](servo-center-readback-fix-20261123.md)。
 
 
-当前阶段：API v39 功能合入与 ARM 候选构建完成，未部署；见 [本轮构建与验收记录](../test-results/servo-merge-v39-20261123/README.md)。
+此前阶段：API v39 功能合入与 ARM 候选构建完成，记录见 [v39 构建与验收记录](../test-results/servo-merge-v39-20261123/README.md)。当前 v40 软件方向配置的验证范围见本页顶部及对应验收计划。
 
 ## 2026-11-23：HD-1910 中位校准与滑块合入（API v39）
 
