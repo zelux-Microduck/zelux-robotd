@@ -3038,7 +3038,12 @@ async fn control_loop<T: RobotIo>(
                     && trial_home_samples < 3
                 {
                     hold = coast.known_positions(hold);
-                    bringup = Bringup::Ready;
+                    bringup = Bringup::Limp;
+                    trial_homed = false;
+                    // The confirmation window is over. Do not keep the joints energized in an
+                    // unconfirmed pose, and do not leave the prior hold target pulling them away
+                    // from home. The power request is handled by the control loop next tick.
+                    intents.request_relax();
                     trial_fault =
                         Some("home feedback confirmation timed out; re-initialize required".into());
                 }
@@ -3363,6 +3368,14 @@ async fn control_loop<T: RobotIo>(
                 true,
                 "homing".into(),
             ),
+            // A trial ramp is only the approach. Keep commanding home after its two-second
+            // interpolation ends while waiting for three fresh stationary feedback samples;
+            // otherwise the old `hold` target pulls the joints away before confirmation.
+            _ if let Some(target) =
+                trial_home_confirmation_target(trial, bringup, tick_start, trial_home_samples) =>
+            {
+                (target, policy_cfg.gain, true, "homing_confirm".into())
+            }
             _ => (hold, policy_cfg.gain, false, "held".into()),
         };
         state.moving.store(moving, Ordering::Relaxed);
@@ -4587,6 +4600,20 @@ fn remove_skill_request(
 // An executed operation invalidates this tick's sample even if its lease already ended.
 fn maintenance_blocks_control(lease_active: bool, command_executed: bool) -> bool {
     lease_active || command_executed
+}
+
+/// Keep the trial robot at the home target after the ramp until measured feedback confirms it.
+fn trial_home_confirmation_target(
+    trial: bool,
+    bringup: Bringup,
+    now: Instant,
+    confirmed_samples: u32,
+) -> Option<[f64; duck_control::NUM_JOINTS]> {
+    let Bringup::Homing { since, .. } = bringup else {
+        return None;
+    };
+    (trial && now.duration_since(since) >= HOME_RAMP && confirmed_samples < 3)
+        .then_some(DEFAULT_POSITION)
 }
 
 fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::PadBindingsResult {
@@ -10062,6 +10089,36 @@ mod tests {
         // Neither other state ramps anything.
         assert!(Bringup::Limp.homing_target(since).is_none());
         assert!(Bringup::Ready.homing_target(since).is_none());
+    }
+
+    #[test]
+    fn trial_homing_keeps_commanding_home_until_feedback_is_confirmed() {
+        let since = Instant::now();
+        let bringup = Bringup::Homing {
+            from: DEFAULT_POSITION,
+            since,
+        };
+
+        assert_eq!(
+            trial_home_confirmation_target(true, bringup, since + HOME_RAMP, 0),
+            Some(DEFAULT_POSITION),
+            "the completed ramp must hold home while feedback settles"
+        );
+        assert_eq!(
+            trial_home_confirmation_target(true, bringup, since + HOME_RAMP, 2),
+            Some(DEFAULT_POSITION),
+            "keep holding home until the third confirmed sample"
+        );
+        assert_eq!(
+            trial_home_confirmation_target(true, bringup, since + HOME_RAMP, 3),
+            None,
+            "once confirmed, the normal ready/hold path takes over"
+        );
+        assert_eq!(
+            trial_home_confirmation_target(false, bringup, since + HOME_RAMP, 0),
+            None,
+            "legacy profiles retain their existing ramp completion behavior"
+        );
     }
 
     /// `1e400` on the wire parses as infinity. Folded into the EMA it is permanent — nothing
