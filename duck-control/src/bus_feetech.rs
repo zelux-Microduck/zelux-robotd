@@ -25,7 +25,7 @@
 //! *SCS 通信协议* v1.0 (2026-06-09); `rustypot`'s `sts3215` table agrees with them.
 
 use std::f64::consts::PI;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustypot::servo::feetech::sts3215::Sts3215Controller;
 
@@ -120,6 +120,8 @@ const PHASE_SPEED_UNIT_FINE: u8 = 1 << 2;
 /// What this backend needs to know that the bus cannot tell it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeetechConfig {
+    /// Explicit native capability, not inferred from a wire protocol.
+    pub hd1910_native: bool,
     /// Feetech `P` per unit of the XL330 `position_p_gain` the rest of the daemon thinks in.
     ///
     /// The control loop's gains (200 running, 160 standing, 50 limp) are XL330 register
@@ -135,6 +137,7 @@ pub struct FeetechConfig {
 impl Default for FeetechConfig {
     fn default() -> Self {
         Self {
+            hd1910_native: false,
             p_scale: 0.16,
             directions: [1.0; NUM_JOINTS],
         }
@@ -170,6 +173,7 @@ impl FeetechConfig {
             };
         }
         Ok(Self {
+            hd1910_native: false,
             p_scale,
             directions: out,
         })
@@ -185,6 +189,8 @@ pub struct FeetechIo {
     /// Voltage and temperatures from the last tick's block, so `slow_sensors` is free.
     last_slow: Option<SlowSensors>,
     imu_dxl: Option<ImuDxl>,
+    native: crate::hd1910::NativeState,
+    last_slow_at: Option<Instant>,
 }
 
 impl FeetechIo {
@@ -314,10 +320,7 @@ impl FeetechIo {
                         .sync_write_raw_data(&ids, 42, &positions)
                         .map_err(|e| IoError::Bus(format!("set torque-on hold positions: {e}")))?;
                 }
-                let data = vec![vec![u8::from(*on)]; ids.len()];
-                self.controller
-                    .sync_write_raw_data(&ids, 40, &data)
-                    .map_err(|e| IoError::Bus(format!("set Studio servo torque: {e}")))?;
+                crate::hd1910::torque_ids(&mut self.controller, &ids, *on)?;
                 Ok(b"ok".to_vec())
             }
             Command::SyncGoals { goals } => {
@@ -437,6 +440,8 @@ impl FeetechIo {
             speed_steps_per_count: 1.0,
             last_slow: None,
             imu_dxl: None,
+            native: Default::default(),
+            last_slow_at: None,
         })
     }
 
@@ -527,7 +532,9 @@ impl FeetechIo {
     fn read_speed_unit(&mut self) -> Result<()> {
         let id = JOINT_IDS[0];
         let phase = first(self.controller.read_phase(id), "phase", id)?;
-        self.speed_steps_per_count = if phase & PHASE_SPEED_UNIT_FINE != 0 {
+        self.speed_steps_per_count = if self.config.hd1910_native {
+            crate::hd1910::SPEED_STEPS_PER_COUNT
+        } else if phase & PHASE_SPEED_UNIT_FINE != 0 {
             1.0
         } else {
             50.0
@@ -652,6 +659,7 @@ impl FeetechIo {
             .sync_read_raw_data(&JOINT_IDS, READ_ADDR, 2)
             .map_err(|e| IoError::Bus(format!("read present positions: {e}")))?;
         if blocks.len() != NUM_JOINTS {
+            self.native.invalidate_velocity();
             return Err(IoError::ShortRead {
                 what: "present positions",
                 expected: NUM_JOINTS,
@@ -676,6 +684,32 @@ impl FeetechIo {
     /// Torque on every servo. Every servo is written whatever the others said — see
     /// [`crate::bus::DynamixelIo::set_torque`] for the fall this guards against.
     pub fn set_torque(&mut self, on: bool) -> Result<()> {
+        if self.config.hd1910_native {
+            if !on {
+                return self.native.abort(&mut self.controller);
+            }
+            let result = (|| {
+                self.native.prepare(&mut self.controller)?;
+                let positions = self.present_positions()?;
+                self.write(&JointTargets::new(positions))?;
+                crate::hd1910::torque_all(&mut self.controller, true)
+            })();
+            return match result {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let cleanup = self.native.abort(&mut self.controller);
+                    Err(IoError::Bus(format!(
+                        "native enable failed: {error}; cleanup: {}",
+                        match cleanup {
+                            Ok(()) => "torque OFF and RAM restoration verified".into(),
+                            Err(e) => format!(
+                                "FAILED, torque state unconfirmed or restoration pending: {e}"
+                            ),
+                        }
+                    )))
+                }
+            };
+        }
         let mut failed = Vec::new();
         for &id in &JOINT_IDS {
             if let Err(e) = self.controller.write_torque_enable(id, on) {
@@ -834,6 +868,32 @@ fn validate_studio_write_range(address: u8, data: &[u8], eeprom: bool) -> Result
     Ok(())
 }
 
+impl crate::hd1910::Registers for Sts3215Controller {
+    fn write_torques(&mut self, ids: &[u8], on: bool) -> Result<()> {
+        // Studio's working SYNC_WRITE path is also the runtime torque transport. Never
+        // treat a successful broadcast as confirmation: torque_ids reads every ID back.
+        let data = vec![vec![u8::from(on)]; ids.len()];
+        self.sync_write_raw_data(ids, 40, &data)
+            .map_err(|e| IoError::Bus(format!("sync_write servo torque {on}: {e}")))
+    }
+    fn read(&mut self, id: u8, address: u8, len: u8) -> Result<Vec<u8>> {
+        self.read_raw_data(id, address, len)
+            .map_err(|e| IoError::Bus(format!("HD1910 read {id}/{address}: {e}")))
+    }
+    fn write(&mut self, id: u8, address: u8, data: &[u8]) -> Result<()> {
+        self.write_raw_data(id, address, data.to_vec())
+            .map(|_| ())
+            .map_err(|e| IoError::Bus(format!("HD1910 write {id}/{address}: {e}")))
+    }
+}
+fn valid_native_feedback(fb: &Feedback) -> bool {
+    fb.position.is_finite()
+        && fb.velocity.is_finite()
+        && fb.volts.is_finite()
+        && fb.volts > 0.0
+        && fb.volts <= 12.6
+        && (0.0..=120.0).contains(&fb.temp_c)
+}
 /// One servo's feedback block, decoded.
 struct Feedback {
     position: f64,
@@ -861,11 +921,19 @@ fn decode_block(block: &[u8], direction: f64, speed_steps_per_count: f64) -> Fee
 
 impl RobotIo for FeetechIo {
     fn read(&mut self) -> Result<Sensors> {
+        if self.config.hd1910_native {
+            self.last_slow = None;
+            self.last_slow_at = None;
+        }
         let blocks = self
             .controller
             .sync_read_raw_data(&JOINT_IDS, READ_ADDR, READ_LEN)
-            .map_err(|e| IoError::Bus(format!("motor sync_read: {e}")))?;
+            .map_err(|e| {
+                self.native.invalidate_velocity();
+                IoError::Bus(format!("motor sync_read: {e}"))
+            })?;
         if blocks.len() != NUM_JOINTS {
+            self.native.invalidate_velocity();
             return Err(IoError::ShortRead {
                 what: "sync_read blocks",
                 expected: NUM_JOINTS,
@@ -881,6 +949,7 @@ impl RobotIo for FeetechIo {
         let mut volts = Vec::with_capacity(NUM_JOINTS);
         for (joint, block) in blocks.iter().enumerate() {
             if block.len() != READ_LEN as usize {
+                self.native.invalidate_velocity();
                 return Err(IoError::ShortRead {
                     what: "motor block",
                     expected: READ_LEN as usize,
@@ -892,6 +961,13 @@ impl RobotIo for FeetechIo {
                 self.config.directions[joint],
                 self.speed_steps_per_count,
             );
+            if self.config.hd1910_native && !valid_native_feedback(&fb) {
+                self.native.invalidate_velocity();
+                return Err(IoError::Bus(format!(
+                    "HD1910 {}: invalid feedback; battery sample rejected",
+                    JOINT_IDS[joint]
+                )));
+            }
             sensors.positions[joint] = fb.position;
             sensors.velocities[joint] = fb.velocity;
             sensors.currents_ma[joint] = fb.current_ma;
@@ -902,7 +978,13 @@ impl RobotIo for FeetechIo {
                 volts.push(fb.volts);
             }
         }
+        if self.config.hd1910_native {
+            sensors.velocities = self
+                .native
+                .delay_velocity(Instant::now(), sensors.velocities);
+        }
         if !volts.is_empty() {
+            self.last_slow_at = Some(Instant::now());
             self.last_slow = Some(SlowSensors {
                 volts: volts.iter().sum::<f64>() / volts.len() as f64,
                 temps_c,
@@ -919,7 +1001,10 @@ impl RobotIo for FeetechIo {
             .positions
             .iter()
             .zip(&self.config.directions)
-            .map(|(&rad, &dir)| rad_to_raw(rad, dir).to_le_bytes().to_vec())
+            // Clear duration/speed left by Studio before streaming 50 Hz targets. A stale
+            // speed limit makes the policy command correct targets that never arrive on time.
+            // RAM 42..47 only; never touch acceleration register 41 or EEPROM here.
+            .map(|(&rad, &dir)| studio_goal_bytes(rad_to_raw(rad, dir), 0))
             .collect();
         self.controller
             .sync_write_raw_data(&JOINT_IDS, GOAL_POSITION_ADDR, &data)
@@ -945,7 +1030,25 @@ impl RobotIo for FeetechIo {
             .map_err(|e| IoError::Bus(format!("reboot {id}: {e}")))
     }
 
+    fn execution_status(&self) -> Option<duck_ipc_proto::DriverExecutionStatus> {
+        self.config
+            .hd1910_native
+            .then(|| duck_ipc_proto::DriverExecutionStatus {
+                contract: "hd1910-native-ram-v1".into(),
+                speed_steps_per_count: self.speed_steps_per_count,
+                armed: self.native.armed(),
+                restore_pending: self.native.restore_pending(),
+                required_p_register: 50,
+                required_p: 5,
+                required_d: 0,
+                required_torque_limit: 1000,
+            })
+    }
     fn set_gain(&mut self, kp: u16) -> Result<()> {
+        // Native arm owns verified RAM gains; never write generic STS EEPROM P.
+        if self.config.hd1910_native {
+            return Ok(());
+        }
         // P only, and with the EEPROM lock left closed: the value takes effect and is not
         // persisted, so a reboot or a power cycle restores whatever the servo was tuned to.
         // D and I are deliberately not zeroed as they are on the XL330 — there the factory D
@@ -965,8 +1068,17 @@ impl RobotIo for FeetechIo {
     /// Before the first successful read there is nothing cached, so one read is made; that is
     /// the `robotd init` case, which asks before any tick has run.
     fn slow_sensors(&mut self) -> Result<SlowSensors> {
-        if self.last_slow.is_none() {
+        if !self.config.hd1910_native && self.last_slow.is_none() {
             self.read()?;
+        }
+        if self.config.hd1910_native
+            && self
+                .last_slow_at
+                .is_none_or(|at| at.elapsed() > Duration::from_millis(200))
+        {
+            return Err(IoError::Bus(
+                "motor voltage sample unavailable or stale".into(),
+            ));
         }
         self.last_slow.ok_or(IoError::ShortRead {
             what: "input voltage",
@@ -999,6 +1111,13 @@ impl RobotIo for FeetechIo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hd1910_policy_stream_clears_studio_speed_without_touching_acceleration() {
+        assert_eq!(studio_goal_bytes(2048, 0), vec![0, 8, 0, 0, 0, 0]);
+        assert_eq!(scale_gain(200, 0.025), 5);
+        assert_eq!(scale_gain(50, 0.025), 1);
+    }
 
     #[test]
     fn studio_offset_codec_and_center_use_register_semantics() {

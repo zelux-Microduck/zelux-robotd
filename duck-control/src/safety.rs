@@ -111,6 +111,9 @@ pub struct Safety<T: RobotIo> {
     /// Tracks the last gain written so an unchanged one is not rewritten every tick — that
     /// would be fifteen bus writes per tick for no reason.
     gain: Option<u16>,
+    /// An explicit torque-off also stops normal target/gain traffic until an explicit enable.
+    /// Do not assume every servo firmware ignores goal writes while torque is disabled.
+    outputs_inhibited: bool,
 }
 
 impl<T: RobotIo> Safety<T> {
@@ -121,6 +124,7 @@ impl<T: RobotIo> Safety<T> {
             falling_for: Duration::ZERO,
             fallen: false,
             gain: None,
+            outputs_inhibited: false,
         }
     }
 
@@ -145,7 +149,24 @@ impl<T: RobotIo> Safety<T> {
         command: &duck_ipc_proto::ServoSessionCommand,
     ) -> Result<Vec<u8>, IoError> {
         crate::io::validate_servo_maintenance(command)?;
-        self.io.servo_maintenance(command)
+        let torque_command = match command {
+            duck_ipc_proto::ServoSessionCommand::SetTorque { on, .. } => Some(*on),
+            _ => None,
+        };
+        if torque_command == Some(false) {
+            // Latch before IO: even a failed/partial OFF must not be followed by hold writes.
+            self.outputs_inhibited = true;
+        }
+        let result = self.io.servo_maintenance(command);
+        if result.is_ok() && torque_command == Some(true) {
+            self.outputs_inhibited = false;
+            self.gain = None;
+        }
+        result
+    }
+
+    pub fn execution_status(&self) -> Option<duck_ipc_proto::DriverExecutionStatus> {
+        self.io.execution_status()
     }
 
     pub fn imu_stale(&self) -> crate::io::ImuStale {
@@ -173,8 +194,17 @@ impl<T: RobotIo> Safety<T> {
     ///    [`Self::apply`] writes; every clamp, the fall gate and the limp gain still apply to *what*
     ///    gets written. A fallen robot with torque on is still commanded `hold` at `gain_limp`.
     pub fn set_torque(&mut self, on: bool) -> Result<(), IoError> {
-        tracing::warn!(on, "torque");
-        self.io.set_torque(on)
+        tracing::info!(on, "torque change requested");
+        if !on {
+            self.outputs_inhibited = true;
+        }
+        self.io.set_torque(on)?;
+        if on {
+            self.outputs_inhibited = false;
+            self.gain = None;
+        }
+        tracing::warn!(on, "torque change completed");
+        Ok(())
     }
 
     /// Reboot these servos, and forget the gain cache: a rebooted servo comes back at its EEPROM
@@ -260,6 +290,9 @@ impl<T: RobotIo> Safety<T> {
         running_gain: u16,
     ) -> Result<Applied, IoError> {
         let mut applied = Applied::default();
+        if self.outputs_inhibited {
+            return Ok(applied);
+        }
 
         // Note what is *not* here: a fall gate. Being down does not stop the caller
         // driving, because the verdict is a report (see the module docs). What a fall is
@@ -351,6 +384,50 @@ mod tests {
 
     fn safety() -> Safety<FakeIo> {
         Safety::new(FakeIo::at(DEFAULT_POSITION), SafetyConfig::default())
+    }
+
+    #[test]
+    fn relax_blocks_normal_outputs_until_a_successful_explicit_enable() {
+        let mut s = safety();
+        s.apply(DEFAULT_POSITION, DEFAULT_POSITION, 200).unwrap();
+        let writes = s.io().writes;
+        s.set_torque(false).unwrap();
+        for _ in 0..10 {
+            s.apply([0.5; NUM_JOINTS], DEFAULT_POSITION, 50).unwrap();
+        }
+        assert_eq!(s.io().writes, writes);
+        assert_eq!(s.io().last_gain, Some(200));
+        s.io.fail_next_torque = true;
+        assert!(s.set_torque(true).is_err());
+        s.apply(DEFAULT_POSITION, DEFAULT_POSITION, 50).unwrap();
+        assert_eq!(
+            s.io().writes,
+            writes,
+            "failed enable must keep outputs inhibited"
+        );
+        s.set_torque(true).unwrap();
+        s.apply(DEFAULT_POSITION, DEFAULT_POSITION, 50).unwrap();
+        assert_eq!(s.io().writes, writes + 1);
+        assert_eq!(s.io().last_gain, Some(50));
+    }
+
+    #[test]
+    fn failed_relax_and_maintenance_off_also_inhibit_normal_outputs() {
+        let mut s = safety();
+        s.io.fail_next_torque = true;
+        assert!(s.set_torque(false).is_err());
+        s.apply(DEFAULT_POSITION, DEFAULT_POSITION, 200).unwrap();
+        assert_eq!(s.io().writes, 0);
+        s.set_torque(true).unwrap();
+        assert!(
+            s.servo_maintenance(&duck_ipc_proto::ServoSessionCommand::SetTorque {
+                on: false,
+                servo_ids: Vec::new(),
+            })
+            .is_err()
+        );
+        s.apply(DEFAULT_POSITION, DEFAULT_POSITION, 200).unwrap();
+        assert_eq!(s.io().writes, 0);
     }
 
     /// A hard footfall spikes gravity briefly. Treating that as a fall would drop the robot

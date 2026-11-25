@@ -426,6 +426,10 @@ impl<B: RobotIo, S: ImuSource> RobotIo for SplitImuIo<B, S> {
         self.last_imu.stale
     }
 
+    fn execution_status(&self) -> Option<duck_ipc_proto::DriverExecutionStatus> {
+        self.bus.execution_status()
+    }
+
     fn imu_ready(&self) -> bool {
         self.last_imu.ready
     }
