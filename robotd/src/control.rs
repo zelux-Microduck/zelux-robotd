@@ -39,6 +39,28 @@ use duck_control::policy::{Net, Policy, PolicyError};
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
 
+/// Conservative first-trial commands. Head/body stay within the training contract,
+/// not the much wider legacy runtime sidecar. Twist is intentionally below training limits.
+pub fn hd1910_trial_command(mut command: Command) -> Command {
+    fn limit(value: f64, bound: f64) -> f64 {
+        if value.is_finite() {
+            value.clamp(-bound, bound)
+        } else {
+            0.0
+        }
+    }
+    for (v, bound) in command.twist.iter_mut().zip([0.05, 0.03, 0.15]) {
+        *v = limit(*v, bound);
+    }
+    for (v, bound) in command.head.iter_mut().zip([0.05, 0.05, 0.07, 0.015]) {
+        *v = limit(*v, bound);
+    }
+    command.body.z = limit(command.body.z, 0.005);
+    command.body.roll = limit(command.body.roll, 0.05);
+    command.body.pitch = limit(command.body.pitch, 0.05);
+    command
+}
+
 /// How recently a request must have arrived, at the end of a chaining skill's window, for
 /// another to start. The prototype chains roulade on "X still held at the window boundary";
 /// here the client holds the button by re-sending the request every tick, so "held" is "a
@@ -654,6 +676,23 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hd1910_trial_stays_inside_training_commands_and_fails_closed_on_nan() {
+        let command = hd1910_trial_command(Command {
+            twist: [1.0, -1.0, f64::NAN],
+            head: [2.0; 4],
+            body: duck_control::obs::BodyPose {
+                z: 1.0,
+                roll: -1.0,
+                pitch: 1.0,
+            },
+        });
+        assert_eq!(command.twist, [0.05, -0.03, 0.0]);
+        assert_eq!(command.head, [0.05, 0.05, 0.07, 0.015]);
+        assert_eq!(command.body.z, 0.005);
+        assert_eq!(command.body.roll, -0.05);
+    }
 
     #[test]
     #[ignore = "requires ONNX Runtime >= 1.23"]

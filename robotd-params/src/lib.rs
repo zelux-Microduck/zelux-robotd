@@ -21,7 +21,9 @@ pub mod imu_management;
 #[cfg(test)]
 mod imu_management_tests;
 pub mod imu_model;
+pub mod policy_profile;
 pub mod registry;
+pub use policy_profile::PolicyProfile;
 
 pub use imu_model::ImuModel;
 
@@ -835,6 +837,8 @@ impl Mode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PolicyParams {
+    /// Explicit model execution contract; native preserves the installed set's behavior.
+    pub profile: PolicyProfile,
     /// Whether to load a policy at all.
     ///
     /// False means slice 1's behaviour: run the loop, hold the pose, stay healthy. That is a
@@ -1434,6 +1438,7 @@ impl std::fmt::Display for Slot {
 /// "walk or roller?" to know the action scale.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedPolicy {
+    pub profile: PolicyProfile,
     pub enabled: bool,
     pub mode: Mode,
     pub walk: PathBuf,
@@ -1622,6 +1627,7 @@ impl PolicyParams {
         let seat = manifest.and_then(|m| m.sitstand());
 
         ResolvedPolicy {
+            profile: self.profile,
             enabled: self.enabled,
             mode: self.mode,
             // `walk` is the one slot that cannot be empty — a robot with no walking network has
@@ -1740,6 +1746,7 @@ pub struct SafetyParams {
 impl Default for PolicyParams {
     fn default() -> Self {
         Self {
+            profile: PolicyProfile::Native,
             enabled: true,
             mode: Mode::Walk,
             walk: None,
@@ -2041,6 +2048,8 @@ impl Default for UpdateGate {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParamsError {
+    #[error("{path}: invalid policy profile: {reason}")]
+    PolicyProfile { path: String, reason: String },
     #[error("reading {path}: {source}")]
     Read {
         path: String,
@@ -2137,6 +2146,10 @@ impl Params {
     /// Reject values that would produce a loop that cannot work, at startup rather than as
     /// a division by zero three seconds later.
     fn validate(&self, path: &Path) -> Result<(), ParamsError> {
+        policy_profile::validate(self).map_err(|reason| ParamsError::PolicyProfile {
+            path: path.display().to_string(),
+            reason,
+        })?;
         if self.bus.imu.source == ImuSourceKind::ImuDxl || self.bus.imu.model.is_some() {
             self.bus
                 .imu

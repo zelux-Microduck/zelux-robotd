@@ -26,6 +26,7 @@ mod servo_maintenance;
 mod soc;
 mod sound;
 mod theremin;
+mod trial_safety;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -538,6 +539,7 @@ struct ServoLease {
 /// fallback for a wedged task/process, while ordinary EOF/write errors return control immediately.
 struct ServoConnectionGuard {
     state: Arc<RobotState>,
+    intents: Arc<Intents>,
     peer: String,
 }
 
@@ -554,6 +556,13 @@ impl Drop for ServoConnectionGuard {
             self.state
                 .servo_session_active
                 .store(false, Ordering::Release);
+            if self
+                .state
+                .servo_maintenance_torque_off
+                .swap(false, Ordering::AcqRel)
+            {
+                self.intents.request_relax();
+            }
         }
     }
 }
@@ -582,6 +591,9 @@ struct RobotState {
     /// distinction that has to survive to the wire, since zero volts and unknown volts look
     /// nothing alike to whoever is deciding whether to charge the robot.
     battery_v: AtomicU64,
+    execution: ArcSwapOption<proto::ExecutionHealth>,
+    battery_raw_v: AtomicU64,
+    battery_sample_us: AtomicU64,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
     /// joint it was. Zero means *not read yet*, same as the battery.
     motor_max_c: AtomicU64,
@@ -605,6 +617,9 @@ struct RobotState {
     /// Active lease suppresses normal control writes until the owner explicitly ends it.
     servo_session: Mutex<Option<ServoLease>>,
     servo_session_active: AtomicBool,
+    /// Last explicit torque command in the active Studio lease. An explicit OFF must survive
+    /// handoff: restore robotd's native RAM snapshot and enter Limp before normal targets resume.
+    servo_maintenance_torque_off: AtomicBool,
     /// Active servo protocol, for the typed Studio-session capability response.
     servo_bus_protocol: String,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
@@ -655,6 +670,7 @@ struct RobotState {
     /// because `robot.policies` has to distinguish a robot that is deliberately holding its pose
     /// from one whose slots merely look empty.
     policy_enabled: bool,
+    trial_profile: bool,
     /// The config file this robot was started with, for the two calls that write it.
     ///
     /// Everything else here reads config once at startup and keeps what it parsed. `pad.bind` has
@@ -782,6 +798,9 @@ impl RobotState {
             consecutive_errors: AtomicU32::new(0),
             startup_bus_failures: AtomicU32::new(0),
             battery_v: AtomicU64::new(0),
+            execution: ArcSwapOption::empty(),
+            battery_raw_v: AtomicU64::new(0),
+            battery_sample_us: AtomicU64::new(0),
             motor_max_c: AtomicU64::new(0),
             motor_mean_c: AtomicU64::new(0),
             motor_hottest: AtomicU32::new(0),
@@ -793,6 +812,7 @@ impl RobotState {
             servo_maintenance: servo_maintenance::ServoMaintenanceQueue::new(),
             servo_session: Mutex::new(None),
             servo_session_active: AtomicBool::new(false),
+            servo_maintenance_torque_off: AtomicBool::new(false),
             servo_bus_protocol: match params.bus.protocol {
                 params::BusProtocol::Dynamixel2 => "dynamixel2".to_owned(),
                 params::BusProtocol::FeetechSts => "feetech-sts".to_owned(),
@@ -808,6 +828,7 @@ impl RobotState {
                 &SlotErrors::default(),
             )),
             policy_enabled: params.policy.enabled,
+            trial_profile: params.policy.profile == params::PolicyProfile::Hd1910WalkV2,
             config_path: config_path.to_owned(),
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
             theremin_ready: AtomicBool::new(false),
@@ -840,6 +861,7 @@ impl RobotState {
                 healthy,
                 degraded,
                 reason,
+                execution: self.execution.load_full().map(|v| (*v).clone()),
                 battery: self.battery(),
                 motors: self.motor_thermal(),
                 cpu_temp_c: {
@@ -894,6 +916,11 @@ impl RobotState {
         // is wrong, instead of leaving a robot that holds a pose and never walks again.
         if let Some(reason) = self.policy_error.load_full() {
             return unhealthy(format!("policy unavailable: {reason}"));
+        }
+        if let Some(execution) = self.execution.load_full()
+            && let Some(fault) = &execution.fault
+        {
+            return degraded(format!("execution fault: {fault}"));
         }
 
         // A slot running its default because an override would not load. Degraded rather than
@@ -1156,7 +1183,7 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
     // The same open as the daemon's, replacement adoption included: `init` is what someone
     // reaches for right after a motor swap, and it must not be the one path that refuses the
     // new servo.
-    let protocol = match bus_protocol(&params.bus) {
+    let protocol = match bus_protocol(&params.bus, params.policy.profile) {
         Ok(protocol) => protocol,
         Err(e) => {
             tracing::error!(error = %e, "invalid [bus] parameters");
@@ -1282,7 +1309,7 @@ fn spawn_control_thread(
             // afterwards. Retrying the read alone was not enough: execution never got there.
             // Refused here rather than retried: a direction list of the wrong length does not
             // fix itself, and waiting on it would read as "servo power is off".
-            let protocol = match bus_protocol(&params.bus) {
+            let protocol = match bus_protocol(&params.bus, params.policy.profile) {
                 Ok(protocol) => protocol,
                 Err(e) => {
                     tracing::error!(error = %e, "invalid [bus] parameters; no control loop");
@@ -1421,13 +1448,14 @@ fn open_bus(port: &str, protocol: &BusProtocol, embedded_imu: bool, attempt: u32
 ///
 /// The parameter crate holds plain values and does not link the control crate, so the checks
 /// that need to know what a joint is — one direction per joint, each of them ±1 — happen here.
-fn bus_protocol(bus: &params::Bus) -> Result<BusProtocol, String> {
+fn bus_protocol(bus: &params::Bus, profile: params::PolicyProfile) -> Result<BusProtocol, String> {
     Ok(match bus.protocol {
         params::BusProtocol::Dynamixel2 => BusProtocol::Dynamixel2,
-        params::BusProtocol::FeetechSts => BusProtocol::FeetechSts(FeetechConfig::new(
-            bus.feetech.p_scale,
-            &bus.feetech.directions,
-        )?),
+        params::BusProtocol::FeetechSts => BusProtocol::FeetechSts({
+            let mut config = FeetechConfig::new(bus.feetech.p_scale, &bus.feetech.directions)?;
+            config.hd1910_native = profile == params::PolicyProfile::Hd1910WalkV2;
+            config
+        }),
     })
 }
 
@@ -1809,6 +1837,15 @@ fn try_controller(
         tracing::warn!("policy disabled; holding the startup pose");
         return Ok(None);
     }
+    policy_cfg
+        .validate_profile()
+        .map_err(PolicyError::Inference)?;
+    if policy_cfg.profile == params::PolicyProfile::Hd1910WalkV2 {
+        duck_control::policy::validate_digest(
+            &policy_cfg.walk,
+            params::policy_profile::HD1910_WALK_SHA256,
+        )?;
+    }
     {
         let tuning = Tuning {
             action_scale: policy_cfg.action_scale,
@@ -1925,6 +1962,16 @@ async fn control_loop<T: RobotIo>(
     // Owned rather than borrowed from `params`, because neither the mode nor the slots stay
     // what the file said: `robot.setMode` replaces the mode, `robot.loadPolicy` replaces one
     // slot, and the line below drops any override this board cannot actually load.
+    let trial = params.policy.profile == params::PolicyProfile::Hd1910WalkV2;
+    // Explicit enable is always required; configuration only controls model availability.
+    if trial {
+        intents.set_enabled(false);
+    }
+    let mut trial_previous_target = DEFAULT_POSITION;
+    let mut trial_fault: Option<String> = None;
+    let mut trial_homed = false;
+    let mut trial_home_samples = 0u32;
+    let mut battery_gate = trial_safety::BatteryGate::default();
     let mut policy_params = params.policy.clone();
     // Slots running their default because an override would not load. Empty on nearly every
     // robot; anything in it makes health degraded and shows up in `robot.policies`.
@@ -2012,7 +2059,8 @@ async fn control_loop<T: RobotIo>(
     tracing::warn!(
         joints = NUM_JOINTS,
         hz = 1.0 / period.as_secs_f64(),
-        driving = controller.is_some(),
+        policy_loaded = controller.is_some(),
+        driving = intents.enabled(),
         "control loop running"
     );
 
@@ -2197,7 +2245,7 @@ async fn control_loop<T: RobotIo>(
 
         let read_at = proto::clock::monotonic_ns();
         let fresh = match safety.read() {
-            Ok(sensors) => {
+            Ok(sensors) if !trial || trial_safety::observation_valid(&sensors) => {
                 state.consecutive_errors.store(0, Ordering::Relaxed);
                 state.last_servo_sample_us.store(
                     state.started.elapsed().as_micros() as u64 + 1,
@@ -2205,6 +2253,13 @@ async fn control_loop<T: RobotIo>(
                 );
                 sensors_read_ns = read_at;
                 Some(sensors)
+            }
+            Ok(_) => {
+                state.consecutive_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::error!("trial invalid observation; explicit re-enable required");
+                intents.set_enabled(false);
+                trial_fault = Some("invalid observation".into());
+                None
             }
             Err(e) => {
                 let n = state.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2241,7 +2296,21 @@ async fn control_loop<T: RobotIo>(
         // `known_positions` only advances on fresh ones, so a coasted tick cannot pretend to
         // know where the joints have moved to.
         let maintenance_at_tick_start = state.servo_session_active.load(Ordering::Acquire);
-        let sensors = coast.sample(fresh);
+        if trial && maintenance_at_tick_start {
+            trial_homed = false;
+            trial_home_samples = 0;
+            intents.set_enabled(false);
+        }
+        // Never infer on a coasted frame in the hardware trial; one loss ends this episode.
+        if trial && (fresh.is_none() || !safety.imu_ready()) && intents.enabled() {
+            intents.set_enabled(false);
+            trial_fault = Some("feedback unavailable or IMU not ready".into());
+            tracing::error!("trial feedback unavailable; policy disabled, re-enable required");
+        }
+        let sensors = if trial { fresh } else { coast.sample(fresh) };
+        if trial {
+            let _ = coast.sample(fresh);
+        }
 
         // Drain one-shot robot actions while Studio owns the bus, but do not let queued power,
         // reboot, shutdown, mode or policy requests take effect behind the maintenance UI.
@@ -2277,7 +2346,27 @@ async fn control_loop<T: RobotIo>(
         }
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
-        let snapshot = intents.snapshot();
+        if trial
+            && matches!(bringup, Bringup::Homing { .. })
+            && (fresh.is_none() || !safety.imu_ready())
+        {
+            bringup = Bringup::Ready;
+            hold = coast.known_positions(hold);
+            trial_homed = false;
+            trial_home_samples = 0;
+            trial_fault =
+                Some("homing interrupted by feedback loss; re-initialize required".into());
+        }
+        let mut snapshot = intents.snapshot();
+        if trial && snapshot.enabled {
+            if bringup != Bringup::Ready || !trial_homed || safety.fallen() {
+                intents.set_enabled(false);
+                snapshot.enabled = false;
+                trial_fault = Some("initialize to home and confirm upright before enabling".into());
+            } else {
+                trial_fault = None;
+            }
+        }
         let (gated, deadman) = safety.gate(snapshot.command, snapshot.twist_age);
         let mut limits: Vec<duck_control::safety::Limit> = deadman.into_iter().collect();
 
@@ -2293,47 +2382,74 @@ async fn control_loop<T: RobotIo>(
             Some(intents::PowerRequest::Init) if powered_off => {
                 tracing::warn!("robot.init ignored: the robot is powering off")
             }
-            Some(intents::PowerRequest::Init) => match (bringup, sensors.as_ref()) {
-                // Unlike `enable`, this needs no policy: "stand up" is a reasonable thing to ask of
-                // a robot with no walking network at all, and it is what a bench robot needs before
-                // anything else can be tested.
-                (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
-                    Ok(()) => {
-                        if seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand()) {
-                            seated_boot = false;
-                            tracing::warn!(
-                                "robot.init: seated boot — rising via the sitstand policy"
-                            );
-                            controller
-                                .as_mut()
-                                .expect("checked above")
-                                .begin_boot_rise();
-                            bringup = Bringup::Ready;
-                        } else {
-                            tracing::warn!(?HOME_RAMP, "robot.init: torque on, ramping to home");
-                            bringup = Bringup::Homing {
-                                from: sensors.positions,
-                                since: tick_start,
-                            };
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "cannot enable torque"),
-                },
-                // Already up: ramp back to home from wherever the joints are, as the
-                // prototype's init_position always does — Start on a robot stopped
-                // mid-crouch must not hand the policy that crouch as its starting pose.
-                // The policy holds off while Homing runs and resumes at Ready.
-                (Bringup::Ready, Some(sensors)) => {
-                    tracing::warn!(?HOME_RAMP, "robot.init: re-homing from the current pose");
-                    bringup = Bringup::Homing {
-                        from: sensors.positions,
-                        since: tick_start,
-                    };
+            Some(intents::PowerRequest::Init)
+                if trial && (fresh.is_none() || !safety.imu_ready()) =>
+            {
+                trial_fault = Some("initialization requires fresh feedback and a ready IMU".into());
+            }
+            Some(intents::PowerRequest::Init) => {
+                if trial {
+                    intents.set_enabled(false);
+                    snapshot.enabled = false;
+                    trial_homed = false;
+                    trial_home_samples = 0;
+                    trial_fault = None;
                 }
-                // Mid-ramp, or no sample to ramp from: nothing to do, and saying so beats
-                // a silent no-op.
-                (state, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
-            },
+                match (bringup, sensors.as_ref()) {
+                    // Unlike `enable`, this needs no policy: "stand up" is a reasonable thing to ask of
+                    // a robot with no walking network at all, and it is what a bench robot needs before
+                    // anything else can be tested.
+                    (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
+                        Ok(()) => {
+                            if seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand())
+                            {
+                                seated_boot = false;
+                                tracing::warn!(
+                                    "robot.init: seated boot — rising via the sitstand policy"
+                                );
+                                controller
+                                    .as_mut()
+                                    .expect("checked above")
+                                    .begin_boot_rise();
+                                bringup = Bringup::Ready;
+                            } else {
+                                tracing::warn!(
+                                    ?HOME_RAMP,
+                                    "robot.init: torque on, ramping to home"
+                                );
+                                bringup = Bringup::Homing {
+                                    from: sensors.positions,
+                                    since: tick_start,
+                                };
+                            }
+                        }
+                        Err(e) => {
+                            if trial {
+                                trial_fault = Some(format!(
+                                    "initialization failed; torque state must be checked: {e}"
+                                ));
+                                intents.set_enabled(false);
+                                state.homed.store(false, Ordering::Relaxed);
+                            }
+                            tracing::warn!(error = %e, "cannot enable torque");
+                        }
+                    },
+                    // Already up: ramp back to home from wherever the joints are, as the
+                    // prototype's init_position always does — Start on a robot stopped
+                    // mid-crouch must not hand the policy that crouch as its starting pose.
+                    // The policy holds off while Homing runs and resumes at Ready.
+                    (Bringup::Ready, Some(sensors)) => {
+                        tracing::warn!(?HOME_RAMP, "robot.init: re-homing from the current pose");
+                        bringup = Bringup::Homing {
+                            from: sensors.positions,
+                            since: tick_start,
+                        };
+                    }
+                    // Mid-ramp, or no sample to ramp from: nothing to do, and saying so beats
+                    // a silent no-op.
+                    (state, _) => tracing::info!(?state, "robot.init: nothing to bring up"),
+                }
+            }
             Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
                 Ok(()) => {
                     tracing::warn!("robot.relax: torque off");
@@ -2341,8 +2457,20 @@ async fn control_loop<T: RobotIo>(
                     // ends up rather than assuming it is still at the home pose.
                     bringup = Bringup::Limp;
                     was_driving = false;
+                    if trial {
+                        trial_homed = false;
+                        trial_home_samples = 0;
+                        state.homed.store(false, Ordering::Relaxed);
+                        trial_fault = None;
+                    }
                 }
                 Err(e) => {
+                    if trial {
+                        trial_homed = false;
+                        state.homed.store(false, Ordering::Relaxed);
+                        intents.set_enabled(false);
+                        trial_fault = Some(format!("relax failed; torque state unconfirmed: {e}"));
+                    }
                     tracing::warn!(error = %e, "cannot cut torque; the robot is still powered")
                 }
             },
@@ -2618,9 +2746,16 @@ async fn control_loop<T: RobotIo>(
         // The battery reading is a ~10 s EMA refreshed once a second, so a load sag cannot
         // reach the floor — a pack that gets there is spent.
         let battery_v = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
+        let confirmed_trial_low = battery_gate.update(
+            state.started.elapsed(),
+            state.battery_sample_us.load(Ordering::Relaxed),
+            f64::from_bits(state.battery_raw_v.load(Ordering::Relaxed)),
+            battery_v,
+        );
         let battery_empty = params.safety.battery_empty_shutdown
             && battery_v > 0.0
-            && battery_v <= duck_control::model::BATTERY_EMPTY_V;
+            && battery_v <= duck_control::model::BATTERY_EMPTY_V
+            && (!trial || confirmed_trial_low);
         if !powered_off && shutdown_sit.is_none() && (intents.take_shutdown() || battery_empty) {
             let can_sit = snapshot.enabled
                 && bringup == Bringup::Ready
@@ -2638,7 +2773,13 @@ async fn control_loop<T: RobotIo>(
                     .begin_shutdown_sit();
                 shutdown_sit = Some(tick_start);
             } else {
-                tracing::warn!(battery_empty, "shutdown: cutting torque and powering off");
+                tracing::warn!(
+                    battery_empty,
+                    battery_v,
+                    raw_v = f64::from_bits(state.battery_raw_v.load(Ordering::Relaxed)),
+                    sample_us = state.battery_sample_us.load(Ordering::Relaxed),
+                    "shutdown: cutting torque and powering off"
+                );
                 cut_torque_before_poweroff(&mut safety);
                 // Goodbye peck; blocking, so it is heard before the poweroff kills this
                 // process's cgroup. The one deliberate block in the loop, on its last tick.
@@ -2825,6 +2966,12 @@ async fn control_loop<T: RobotIo>(
             },
         };
 
+        let command = if policy_cfg.profile == params::PolicyProfile::Hd1910WalkV2 {
+            control::hd1910_trial_command(command)
+        } else {
+            command
+        };
+
         // Bring the robot up when someone asks it to drive and it has no torque yet.
         //
         // Not gated on the fall: a fallen robot ramps like any other, as the prototype
@@ -2880,6 +3027,23 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        if trial && let Bringup::Homing { since, .. } = bringup {
+            if tick_start.duration_since(since) >= HOME_RAMP {
+                if fresh.as_ref().is_some_and(trial_safety::home_measured) && safety.imu_ready() {
+                    trial_home_samples += 1;
+                } else {
+                    trial_home_samples = 0;
+                }
+                if tick_start.duration_since(since) > Duration::from_secs(8)
+                    && trial_home_samples < 3
+                {
+                    hold = coast.known_positions(hold);
+                    bringup = Bringup::Ready;
+                    trial_fault =
+                        Some("home feedback confirmation timed out; re-initialize required".into());
+                }
+            }
+        }
         // The ramp finishing is what makes the policy eligible to drive.
         //
         // Unless the robot went home for a swap whose networks are still loading. Then it holds
@@ -2895,6 +3059,7 @@ async fn control_loop<T: RobotIo>(
             hold = DEFAULT_POSITION;
         } else if let Bringup::Homing { .. } = bringup
             && bringup.homing_target(tick_start).is_none()
+            && (!trial || trial_home_samples >= 3)
         {
             // Home, and a switch waiting: load the other mode's bundle here, where the robot is
             // standing still at a known pose with torque on. `Policy::load` validates and warms
@@ -2921,8 +3086,14 @@ async fn control_loop<T: RobotIo>(
                 );
             }
 
-            tracing::warn!("at the home pose; the policy has the robot");
+            tracing::warn!(
+                policy_enabled = intents.enabled(),
+                "home reached; policy requires explicit enable"
+            );
             bringup = Bringup::Ready;
+            if trial {
+                trial_homed = true;
+            }
             hold = DEFAULT_POSITION;
         }
         // A loaded policy change, applied where it is safe to: at the home pose the ramp above
@@ -3017,9 +3188,10 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        state
-            .homed
-            .store(bringup == Bringup::Ready, Ordering::Relaxed);
+        state.homed.store(
+            bringup == Bringup::Ready && (!trial || trial_homed),
+            Ordering::Relaxed,
+        );
         // Beside `homed` and for the same reason: a client deciding what to press needs the
         // robot's answer, not its own guess. No controller means no seat to be in.
         state.sitting.store(
@@ -3054,6 +3226,9 @@ async fn control_loop<T: RobotIo>(
             && imu_warm
             && !powered_off;
 
+        if trial && !was_driving {
+            trial_previous_target = hold;
+        }
         if driving && !was_driving {
             // Starting fresh: a stale previous action in the observation, or a filter
             // anchored to where the robot was a minute ago, would both show up as a lurch.
@@ -3062,7 +3237,7 @@ async fn control_loop<T: RobotIo>(
             // fires again within a few ticks, and resetting then re-introduces exactly the
             // discontinuity the reset is for: a zeroed action the policy observes, and a
             // low-pass filter with no anchor.
-            if reset_on_resume(stopped_driving_at, tick_start)
+            if (trial || reset_on_resume(stopped_driving_at, tick_start))
                 && let Some(controller) = controller.as_mut()
             {
                 controller.reset();
@@ -3070,7 +3245,7 @@ async fn control_loop<T: RobotIo>(
         }
         if was_driving && !driving {
             stopped_driving_at = Some(tick_start);
-            if !snapshot.enabled {
+            if !snapshot.enabled && !trial {
                 // Even a brief explicit disable ends the recurrent episode. The resume
                 // grace period below is for dropped sensor reads, not a user's stop.
                 if let Some(controller) = controller.as_mut() {
@@ -3140,14 +3315,39 @@ async fn control_loop<T: RobotIo>(
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
-                    Ok(step) => (
-                        step.targets,
-                        step.gain,
-                        // A scripted move is motion whatever the twist says; so is walking.
-                        step.busy || command.twist_magnitude() > 0.0,
-                        step.label,
-                    ),
+                    Ok(step)
+                        if !trial
+                            || trial_safety::targets_valid(
+                                &step.targets,
+                                &trial_previous_target,
+                            ) =>
+                    {
+                        (
+                            step.targets,
+                            step.gain,
+                            // A scripted move is motion whatever the twist says; so is walking.
+                            step.busy || command.twist_magnitude() > 0.0,
+                            step.label,
+                        )
+                    }
+                    Ok(_) => {
+                        intents.set_enabled(false);
+                        trial_fault = Some("target envelope exceeded".into());
+                        tracing::error!(
+                            "trial target envelope exceeded; explicit re-enable required"
+                        );
+                        (
+                            coast.known_positions(hold),
+                            policy_cfg.gain,
+                            false,
+                            "trial_fault".into(),
+                        )
+                    }
                     Err(e) => {
+                        if trial {
+                            intents.set_enabled(false);
+                            trial_fault = Some(format!("inference failed: {e}"));
+                        }
                         tracing::warn!(error = %e, "inference failed; holding");
                         (hold, policy_cfg.gain, false, "held".into())
                     }
@@ -3349,6 +3549,7 @@ async fn control_loop<T: RobotIo>(
         }
 
         // Studio maintenance is executed only by the bus-owning control loop.
+        let mut maintenance_command_executed = false;
         if let Some(request) = state.servo_maintenance.try_next() {
             if fresh.is_none() || !state.servo_session_active.load(Ordering::Acquire) {
                 request.complete(Err(
@@ -3359,9 +3560,29 @@ async fn control_loop<T: RobotIo>(
                     "servo maintenance request expired before execution".into()
                 ));
             } else {
+                // A lease may end concurrently after this operation. Never write a normal
+                // target later in the same tick using the pre-maintenance sensor sample.
+                maintenance_command_executed = true;
+                if matches!(
+                    &request.command,
+                    proto::ServoSessionCommand::SetTorque { on: false, .. }
+                ) {
+                    // Remember intent before touching the bus. A partial broadcast/error must
+                    // trigger a second verified off attempt and native-state restoration at handoff.
+                    state
+                        .servo_maintenance_torque_off
+                        .store(true, Ordering::Release);
+                }
                 let result = safety
                     .servo_maintenance(&request.command)
                     .map_err(|e| e.to_string());
+                if result.is_ok()
+                    && let proto::ServoSessionCommand::SetTorque { on, .. } = &request.command
+                {
+                    state
+                        .servo_maintenance_torque_off
+                        .store(!on, Ordering::Release);
+                }
                 request.complete(result);
             }
         }
@@ -3382,12 +3603,27 @@ async fn control_loop<T: RobotIo>(
             .unwrap_or(false);
         if lease_expired {
             state.servo_session_active.store(false, Ordering::Release);
+            if state
+                .servo_maintenance_torque_off
+                .swap(false, Ordering::AcqRel)
+            {
+                intents.request_relax();
+            }
             tracing::warn!(
                 "servo maintenance lease expired; normal control will resume from a fresh sample"
             );
         }
-        let maintenance_active = state.servo_session_active.load(Ordering::Acquire);
+        let maintenance_active = maintenance_blocks_control(
+            state.servo_session_active.load(Ordering::Acquire),
+            maintenance_command_executed,
+        );
         if maintenance_active {
+            if trial {
+                trial_homed = false;
+                trial_home_samples = 0;
+                state.homed.store(false, Ordering::Relaxed);
+                intents.set_enabled(false);
+            }
             if let Some(instrument) = theremin.as_mut() {
                 instrument.set_active(false);
             }
@@ -3412,14 +3648,64 @@ async fn control_loop<T: RobotIo>(
                 stopped_driving_at = Some(tick_start);
                 maintenance_was_active = false;
             }
+            // Safety latches explicit torque-off, including Studio maintenance torque-off.
+            // A handoff must not resume normal hold writes until an explicit torque enable.
             if !maintenance_was_active {
+                if trial
+                    && driving
+                    && !trial_safety::targets_valid(&targets, &trial_previous_target)
+                {
+                    intents.set_enabled(false);
+                    trial_fault = Some("final target envelope exceeded".into());
+                    targets = coast.known_positions(hold);
+                }
                 match safety.apply(targets, hold, gain) {
-                    Ok(applied) => limits.extend(applied.limits),
-                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
+                    Ok(applied) => {
+                        if trial && driving {
+                            trial_previous_target = targets;
+                        }
+                        limits.extend(applied.limits);
+                    }
+                    Err(e) => {
+                        if trial {
+                            intents.set_enabled(false);
+                            trial_fault = Some(format!("bus write failed: {e}"));
+                        }
+                        tracing::warn!(error = %e, "bus write failed");
+                    }
                 }
             }
         }
 
+        if trial {
+            let stamp = state.battery_sample_us.load(Ordering::Relaxed);
+            state.execution.store(Some(Arc::new(proto::ExecutionHealth {
+                profile: "hd1910-walk-v2".into(),
+                policy_enabled: intents.enabled(),
+                state: if trial_fault.is_some() {
+                    "fault"
+                } else if intents.enabled() {
+                    "policy"
+                } else if bringup == Bringup::Ready {
+                    "holding"
+                } else if matches!(bringup, Bringup::Homing { .. }) {
+                    "homing"
+                } else {
+                    "limp"
+                }
+                .into(),
+                fault: trial_fault.clone(),
+                action_scale: policy_cfg.action_scale,
+                head_lowpass: policy_cfg.head_lowpass.unwrap_or(1.0),
+                legs_lowpass: policy_cfg.legs_lowpass.unwrap_or(1.0),
+                driver: safety.execution_status(),
+                battery_raw_v: (stamp > 0)
+                    .then(|| f64::from_bits(state.battery_raw_v.load(Ordering::Relaxed))),
+                battery_age_ms: (stamp > 0).then(|| {
+                    (state.started.elapsed().as_micros() as u64).saturating_sub(stamp) / 1000
+                }),
+            })));
+        }
         // Only assemble a frame when somebody is subscribed. On a robot nobody usually is,
         // and this would otherwise be a per-tick allocation on the thread that should not
         // be visiting the allocator without a reason.
@@ -3632,7 +3918,15 @@ fn publish_slow_sensors<T: RobotIo>(io: &mut Safety<T>, state: &RobotState) {
     }
 
     match io.slow_sensors() {
-        Ok(slow) => {
+        Ok(slow) if slow.volts.is_finite() && slow.volts > 0.0 && slow.volts <= 16.8 => {
+            state
+                .battery_raw_v
+                .store(slow.volts.to_bits(), Ordering::Relaxed);
+            state.battery_sample_us.store(
+                state.started.elapsed().as_micros() as u64,
+                Ordering::Relaxed,
+            );
+            tracing::debug!(raw_v = slow.volts, "fresh motor battery sample");
             let previous = f64::from_bits(state.battery_v.load(Ordering::Relaxed));
             // Seed from the first reading rather than blending up from zero, which would
             // spend ten seconds reporting a battery flatter than it is.
@@ -3659,6 +3953,7 @@ fn publish_slow_sensors<T: RobotIo>(io: &mut Safety<T>, state: &RobotState) {
                 .store(mean_c.to_bits(), Ordering::Relaxed);
             state.motor_hottest.store(hottest as u32, Ordering::Relaxed);
         }
+        Ok(_) => tracing::warn!("invalid battery sample rejected"),
         // Keep the last sample. A single failed transaction is ordinary on a serial bus, and
         // dropping to "unknown" over one would make the reported battery flicker. A bus that
         // is really gone already shows up in the verdict and in `bus.consecutive_errors`.
@@ -3788,6 +4083,7 @@ async fn handle(
     );
     let _servo_connection_guard = ServoConnectionGuard {
         state: Arc::clone(&state),
+        intents: Arc::clone(&intents),
         peer: connection_id.clone(),
     };
     let (read_half, mut write_half) = stream.into_split();
@@ -4288,6 +4584,11 @@ fn remove_skill_request(
 /// when pressed — a skill somebody removed, or a name typed wrong before this daemon could check
 /// it. Pressing the button is otherwise the only way to discover that, and a button that silently
 /// does nothing reads as a broken robot rather than a stale config.
+// An executed operation invalidates this tick's sample even if its lease already ended.
+fn maintenance_blocks_control(lease_active: bool, command_executed: bool) -> bool {
+    lease_active || command_executed
+}
+
 fn pad_bindings_report(config: &std::path::Path, state: &RobotState) -> proto::PadBindingsResult {
     let bindings = params::edit::pad_bindings(config).unwrap_or_default();
     let defaults = params::PadParams::default();
@@ -4984,6 +5285,9 @@ fn dispatch_servo_session(
                             // A fresh operator enable is required after release.
                             intents.stop();
                             intents.set_enabled(false);
+                            state
+                                .servo_maintenance_torque_off
+                                .store(false, Ordering::Release);
                             state.servo_session_active.store(true, Ordering::Release);
                             Ok(proto::ServoSessionResult {
                                 active: true,
@@ -5009,6 +5313,14 @@ fn dispatch_servo_session(
             {
                 *slot = None;
                 state.servo_session_active.store(false, Ordering::Release);
+                if state
+                    .servo_maintenance_torque_off
+                    .swap(false, Ordering::AcqRel)
+                {
+                    // An explicit Studio torque-off survives handoff. The control loop restores
+                    // the native HD1910 RAM snapshot before normal targets can resume.
+                    intents.request_relax();
+                }
                 Ok(proto::ServoSessionResult::default())
             }
             Ok(slot) if slot.is_none() => Ok(proto::ServoSessionResult::default()),
@@ -5470,6 +5782,21 @@ fn dispatch_with_peer(
             // in the client, because a client-side belief drifts (relax, shutdown, either
             // side restarting) and a stale one turns Start into a no-op every other press.
             let on = if p.toggle { !intents.enabled() } else { p.on };
+            if state.trial_profile
+                && on
+                && (!state.homed.load(Ordering::Relaxed)
+                    || !state.imu_ready.load(Ordering::Relaxed)
+                    || state.fallen.load(Ordering::Relaxed)
+                    || !state.policy_enabled
+                    || state.policy_error.load().is_some())
+            {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused(
+                        "trial requires a loaded policy, fresh IMU and confirmed upright home; initialize first",
+                    ),
+                );
+            }
             // Never refused for being down. Start on a robot lying on the floor is exactly
             // how someone asks it to stand back up, and it brings the robot up and hands it
             // to the standing policy like any other enable.
@@ -5482,7 +5809,13 @@ fn dispatch_with_peer(
                 proto::IntentResult {
                     accepted: true,
                     reason: Some(
-                        if on {
+                        if state.trial_profile {
+                            if on {
+                                "enable requested; control loop validates fresh feedback"
+                            } else {
+                                "disabled — holding measured pose"
+                            }
+                        } else if on {
                             "enabled — driving"
                         } else {
                             "disabled — returning to the home pose"
@@ -5843,6 +6176,11 @@ mod tests {
             dispatch_with_peer(&state, &intents, id(), &end, Some("uid:agent-connection"));
         assert!(accepted.error.is_none());
         assert!(!state.servo_session_active.load(Ordering::Acquire));
+        assert_eq!(
+            intents.take_power_request(),
+            None,
+            "handoff without an explicit Studio torque-off must not request relax"
+        );
     }
 
     #[test]
@@ -6458,6 +6796,35 @@ mod tests {
             .result_as()
             .unwrap();
         assert!(init.accepted, "nor may init refuse for gravity");
+    }
+
+    #[test]
+    fn trial_enable_reports_refusal_before_home_but_disable_always_works() {
+        let mut params = Params::default();
+        params.policy.profile = params::PolicyProfile::Hd1910WalkV2;
+        let state = RobotState::new(&params, Path::new("/test/robotd.toml"), false, false);
+        let intents = Arc::new(Intents::new());
+        let ask = |on| -> proto::IntentResult {
+            dispatch(
+                &state,
+                &intents,
+                proto::Id::Number(1),
+                &proto::Call::RobotEnable(proto::EnableParams { on, toggle: false }),
+            )
+            .result_as()
+            .unwrap()
+        };
+        assert!(!ask(true).accepted);
+        assert!(!intents.enabled());
+        assert!(ask(false).accepted);
+        state.homed.store(true, Ordering::Relaxed);
+        state.imu_ready.store(true, Ordering::Relaxed);
+        state.fallen.store(false, Ordering::Relaxed);
+        assert!(ask(true).accepted);
+        state.imu_ready.store(false, Ordering::Relaxed);
+        assert!(!ask(true).accepted);
+        assert!(ask(false).accepted);
+        assert!(!intents.enabled());
     }
 
     /// The theremin ships **off**, and the refusal has to name the switch.
@@ -9195,6 +9562,234 @@ mod tests {
         assert_eq!(torque, None, "the loop powered the joints on its own");
         assert_eq!(writes, 0, "torque was written {writes} times at startup");
         assert!(!s.homed.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn trial_restart_and_init_never_enable_the_policy() {
+        let mut params = fake_params();
+        params.policy.enabled = false;
+        params.policy.profile = params::PolicyProfile::Hd1910WalkV2;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        intents.set_enabled(true);
+        let loop_state = Arc::clone(&state);
+        let loop_intents = Arc::clone(&intents);
+        let task = tokio::spawn(async move {
+            control_loop(
+                FakeIo::at(DEFAULT_POSITION),
+                loop_state,
+                loop_intents,
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(5),
+                noop_poweroff(),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.ticks.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!intents.enabled());
+            assert!(!state.homed.load(Ordering::Relaxed));
+            intents.request_init();
+            while !state.homed.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!intents.enabled());
+            let execution = state.health().execution.unwrap();
+            assert_eq!(execution.profile, "hd1910-walk-v2");
+            assert_eq!(execution.state, "holding");
+            assert!(!execution.policy_enabled);
+            // A maintenance lease may move joints; ending it must not reuse an old home.
+            state.servo_session_active.store(true, Ordering::Release);
+            let at = state.ticks.load(Ordering::Relaxed);
+            while state.ticks.load(Ordering::Relaxed) < at + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!state.homed.load(Ordering::Relaxed));
+            state.servo_session_active.store(false, Ordering::Release);
+            let at = state.ticks.load(Ordering::Relaxed);
+            while state.ticks.load(Ordering::Relaxed) < at + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!state.homed.load(Ordering::Relaxed));
+            assert!(!intents.enabled());
+        })
+        .await
+        .expect("trial loop must reach a confirmed home without enabling policy");
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trial_failed_init_is_visible_and_only_verified_relax_clears_fault() {
+        let mut params = fake_params();
+        params.policy.enabled = false;
+        params.policy.profile = params::PolicyProfile::Hd1910WalkV2;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let loop_state = Arc::clone(&state);
+        let loop_intents = Arc::clone(&intents);
+        let task = tokio::spawn(async move {
+            let mut io = FakeIo::at(DEFAULT_POSITION);
+            io.fail_next_torque = true;
+            control_loop(
+                io,
+                loop_state,
+                loop_intents,
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(5),
+                noop_poweroff(),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.ticks.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            intents.request_init();
+            loop {
+                if let Some(e) = state.health().execution {
+                    if e.fault.is_some() {
+                        assert_eq!(e.state, "fault");
+                        assert!(e.fault.unwrap().contains("injected torque failure"));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!state.health().healthy);
+            assert!(state.health().degraded);
+            assert!(!state.homed.load(Ordering::Relaxed));
+            assert!(!intents.enabled());
+            intents.request_relax();
+            loop {
+                if state.health().execution.is_some_and(|e| e.fault.is_none()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(state.health().execution.unwrap().state, "limp");
+            assert!(!intents.enabled());
+        })
+        .await
+        .expect("fault must be published and cleared after successful relax");
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn trial_failed_relax_is_visible_and_successful_retry_clears_fault() {
+        let mut params = fake_params();
+        params.policy.enabled = false;
+        params.policy.profile = params::PolicyProfile::Hd1910WalkV2;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let loop_state = Arc::clone(&state);
+        let loop_intents = Arc::clone(&intents);
+        let task = tokio::spawn(async move {
+            let mut io = FakeIo::at(DEFAULT_POSITION);
+            io.fail_next_torque = true;
+            control_loop(
+                io,
+                loop_state,
+                loop_intents,
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(5),
+                noop_poweroff(),
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while state.ticks.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            intents.request_relax();
+            loop {
+                if let Some(e) = state.health().execution {
+                    if e.fault.is_some() {
+                        assert_eq!(e.state, "fault");
+                        assert!(e.fault.unwrap().contains("injected torque failure"));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!state.health().healthy);
+            assert!(state.health().degraded);
+            assert!(!state.homed.load(Ordering::Relaxed));
+            assert!(!intents.enabled());
+            intents.request_relax();
+            loop {
+                if state.health().execution.is_some_and(|e| e.fault.is_none()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(state.health().execution.unwrap().state, "limp");
+            assert!(!intents.enabled());
+        })
+        .await
+        .expect("fault must be published and cleared after successful relax");
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn maintenance_command_blocks_same_tick_after_lease_ends() {
+        assert!(maintenance_blocks_control(false, true));
+        assert!(maintenance_blocks_control(true, true));
+        assert!(maintenance_blocks_control(true, false));
+        assert!(!maintenance_blocks_control(false, false));
+    }
+
+    #[test]
+    fn an_explicit_studio_torque_off_survives_handoff_as_a_relax_request() {
+        let (_dir, state) = state_over("");
+        let intents = Intents::new();
+        state
+            .servo_maintenance_torque_off
+            .store(true, Ordering::Release);
+        let session = "studio-session".to_owned();
+        *state.servo_session.lock().unwrap() = Some(ServoLease {
+            id: session.clone(),
+            peer: "uid:studio".into(),
+            last_seen: Instant::now(),
+        });
+        let end = proto::Call::RobotServoSession(proto::ServoSessionParams::End {
+            session_id: session,
+        });
+        let response = dispatch_with_peer(
+            &state,
+            &intents,
+            proto::Id::Number(1),
+            &end,
+            Some("uid:studio"),
+        );
+        assert!(response.error.is_none());
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Relax)
+        );
+        assert!(!state.servo_maintenance_torque_off.load(Ordering::Acquire));
     }
 
     /// Enabling a policy that is not there must not power the joints either.

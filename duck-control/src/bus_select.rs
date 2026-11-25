@@ -133,6 +133,10 @@ impl RobotIo for AnyBus {
         each!(self, io => io.reboot(id))
     }
 
+    fn execution_status(&self) -> Option<duck_ipc_proto::DriverExecutionStatus> {
+        each!(self, io => io.execution_status())
+    }
+
     fn slow_sensors(&mut self) -> Result<SlowSensors> {
         each!(self, io => io.slow_sensors())
     }

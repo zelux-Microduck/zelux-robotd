@@ -366,7 +366,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v38: servo begin explicitly confirms physical support for pre-home maintenance.
 /// v39: servo maintenance provides model directions and compare-and-set center offsets.
 /// v40: robot.servoDirections provides persistent, revision-checked software direction management.
-pub const API_VERSION: u32 = 40;
+pub const API_VERSION: u32 = 42;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -3429,11 +3429,38 @@ pub struct ServoSessionResult {
 // No `Eq`: the battery reading is a float. Nothing compares these for exact equality
 // outside tests, where `PartialEq` is what `assert_eq!` needs anyway.
 //
+/// Typed execution diagnostics; availability is not motion approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DriverExecutionStatus {
+    pub contract: String,
+    pub speed_steps_per_count: f64,
+    pub armed: bool,
+    pub restore_pending: bool,
+    pub required_p_register: u8,
+    pub required_p: u8,
+    pub required_d: u8,
+    pub required_torque_limit: u16,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionHealth {
+    pub profile: String,
+    pub policy_enabled: bool,
+    pub state: String,
+    pub fault: Option<String>,
+    pub action_scale: f64,
+    pub head_lowpass: f64,
+    pub legs_lowpass: f64,
+    pub driver: Option<DriverExecutionStatus>,
+    pub battery_raw_v: Option<f64>,
+    pub battery_age_ms: Option<u64>,
+}
 // `Default` is "nothing known": not healthy, nothing measured. That is the honest starting
 // point — and it means the next reported field added here does not break every caller that
 // builds one.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct HealthResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionHealth>,
     pub healthy: bool,
     /// Set when the reason is a property of the *board*, not of the running release.
     ///

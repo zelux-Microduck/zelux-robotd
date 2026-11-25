@@ -158,6 +158,11 @@ pub const REGISTRY: &[Entry] = &[
          the mode a reboot comes back in",
     ),
     entry(
+        "policy.profile",
+        Kind::Choice(&["native", "hd1910-walk-v2"]),
+        "Model execution contract; hd1910-walk-v2 requires its matched trial bundle",
+    ),
+    entry(
         "policy.skill",
         Kind::Table,
         "One-shot skills, in priority order — add and remove with `robotctl policy`",

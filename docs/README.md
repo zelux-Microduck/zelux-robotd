@@ -1,5 +1,8 @@
 # Docs
 
+The [HD1910 policy adapter](design/hd1910-policy-adapter.md) owns the explicit
+walk-only bench-trial execution profile and its deployment preflight.
+
 The [README](../README.md) is the front door — what a microduck is, and where to go. If you have
 one in front of you and want to drive it, start at the [cheat sheet](robot/cheatsheet.md).
 

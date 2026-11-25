@@ -110,6 +110,8 @@ hz = 50
 # max_consecutive_errors = 10
 
 [policy]
+# Explicit reviewed execution profile; hd1910-walk-v1 requires the matching trial bundle.
+# profile = "native"
 # Whether to load a policy at all.
 #
 # `false` runs the loop and holds whatever pose the robot started in, and stays healthy

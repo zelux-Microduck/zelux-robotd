@@ -452,6 +452,22 @@ pub fn validate(path: &Path) -> Result<(), PolicyError> {
     catching_ort_panics(|| open(path).map(drop))
 }
 
+/// Pin an explicitly selected execution profile to its reviewed model, before loading ORT.
+pub fn validate_digest(path: &Path, expected: &str) -> Result<(), PolicyError> {
+    let bytes = std::fs::read(path).map_err(|source| PolicyError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if digest != expected {
+        return Err(shape_error(path, "model SHA256", expected, digest));
+    }
+    Ok(())
+}
+
 /// The mjlab/rsl_rl LSTM export passes state explicitly. Buffers belong to one
 /// session, are allocated at load, and are never shared between policy slots.
 struct Network {

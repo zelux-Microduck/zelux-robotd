@@ -219,6 +219,10 @@ pub trait RobotIo {
     /// `sync_read` blocks identical to their predecessor: the board answered but did not
     /// refresh, which means the policy would be fed dead orientation. Invisible unless
     /// someone counts it, which is why it is counted.
+    fn execution_status(&self) -> Option<duck_ipc_proto::DriverExecutionStatus> {
+        None
+    }
+
     fn imu_stale(&self) -> ImuStale {
         ImuStale::default()
     }
@@ -262,6 +266,8 @@ pub struct FakeIo {
     /// How many times torque was written, so a test can tell "brought up once" from "written every
     /// tick" — the latter being a bus transaction per joint per tick.
     pub torque_writes: usize,
+    /// Inject a rejected torque request without claiming a hardware state change.
+    pub fail_next_torque: bool,
     /// Every servo id rebooted, in order.
     pub reboots: Vec<u8>,
 }
@@ -290,6 +296,7 @@ impl FakeIo {
             track_targets: true,
             torque: None,
             torque_writes: 0,
+            fail_next_torque: false,
             reboots: Vec::new(),
         }
     }
@@ -353,6 +360,9 @@ impl RobotIo for FakeIo {
     }
 
     fn set_torque(&mut self, on: bool) -> Result<()> {
+        if std::mem::take(&mut self.fail_next_torque) {
+            return Err(IoError::Bus("injected torque failure".into()));
+        }
         self.torque = Some(on);
         self.torque_writes += 1;
         Ok(())
