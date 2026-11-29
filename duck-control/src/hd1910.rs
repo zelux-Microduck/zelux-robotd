@@ -1,7 +1,6 @@
 //! HD1910 native RAM contract. No model paths, IMU decoding, EEPROM or second UART owner.
 use crate::io::{IoError, Result};
-use crate::model::{JOINT_IDS, NUM_JOINTS};
-use std::time::{Duration, Instant};
+use crate::model::JOINT_IDS;
 
 pub const SPEED_STEPS_PER_COUNT: f64 = 50.0;
 /// Register addresses belong to this driver, not to an ONNX package.
@@ -76,7 +75,6 @@ struct Saved {
 pub struct NativeState {
     saved: Vec<Saved>,
     armed: bool,
-    previous_velocity: Option<(Instant, [f64; NUM_JOINTS])>,
 }
 impl NativeState {
     /// Explicit initialization starts its own OFF barrier, not a historical relax request.
@@ -145,7 +143,6 @@ impl NativeState {
     /// Caller must verify torque OFF first. Retain rollback data until every readback succeeds.
     pub fn restore(&mut self, io: &mut impl Registers) -> Result<()> {
         self.armed = false;
-        self.previous_velocity = None;
         for row in &self.saved {
             if read::<1>(io, row.id, 40)? != [0] {
                 return Err(IoError::Bus(
@@ -160,25 +157,11 @@ impl NativeState {
         self.saved.clear();
         Ok(())
     }
-    pub fn delay_velocity(
-        &mut self,
-        now: Instant,
-        current: [f64; NUM_JOINTS],
-    ) -> [f64; NUM_JOINTS] {
-        let out = self
-            .previous_velocity
-            .filter(|(at, _)| now.duration_since(*at) <= Duration::from_millis(100))
-            .map_or(current, |(_, v)| v);
-        self.previous_velocity = Some((now, current));
-        out
-    }
-    pub fn invalidate_velocity(&mut self) {
-        self.previous_velocity = None;
-    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::NUM_JOINTS;
     use std::collections::BTreeMap;
     struct Fake {
         regs: BTreeMap<(u8, u8), u8>,
@@ -305,25 +288,6 @@ mod tests {
         s.restore(&mut io).unwrap();
         assert_eq!(io.regs, original);
         assert!(!s.restore_pending());
-    }
-    #[test]
-    fn velocity_delay_resets_on_failure_and_long_gap() {
-        let mut s = NativeState::default();
-        let t = Instant::now();
-        assert_eq!(s.delay_velocity(t, [1.; NUM_JOINTS]), [1.; NUM_JOINTS]);
-        assert_eq!(
-            s.delay_velocity(t + Duration::from_millis(20), [2.; NUM_JOINTS]),
-            [1.; NUM_JOINTS]
-        );
-        s.invalidate_velocity();
-        assert_eq!(
-            s.delay_velocity(t + Duration::from_millis(40), [3.; NUM_JOINTS]),
-            [3.; NUM_JOINTS]
-        );
-        assert_eq!(
-            s.delay_velocity(t + Duration::from_millis(200), [4.; NUM_JOINTS]),
-            [4.; NUM_JOINTS]
-        );
     }
 
     #[test]

@@ -57,6 +57,9 @@ own the mechanism is the bug.
 | [`boot-recovery-net.md`](design/boot-recovery-net.md) | Falling back to golden when the release that booted cannot start its daemons. |
 | [`simulation.md`](design/simulation.md) | The twin: where the seam between daemon and body is, the body protocol, the fake radio, the containers, and what it is and is not a twin of. |
 
+Driver ownership, stop/exit/unload semantics and API 43 routing are owned by
+[driver-control-session.md](design/driver-control-session.md).
+
 ## `project/` — you are running the project
 
 Dated records rather than reference. They describe a moment, and go stale on purpose.

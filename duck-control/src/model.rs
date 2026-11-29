@@ -11,6 +11,17 @@
 /// Left leg (5) · neck/head/mouth (5) · right leg (5).
 pub const NUM_JOINTS: usize = 15;
 
+/// Physical IDs in logical/model order. Never changes EEPROM addresses or model slots.
+pub fn joint_ids(leg_ids_mirrored: bool) -> [u8; NUM_JOINTS] {
+    let mut ids = JOINT_IDS;
+    if leg_ids_mirrored {
+        for index in 0..5 {
+            ids.swap(index, index + 10);
+        }
+    }
+    ids
+}
+
 /// Dynamixel IDs, indexed as [`JOINT_NAMES`].
 pub const JOINT_IDS: [u8; NUM_JOINTS] = [
     20, 21, 22, 23, 24, // left leg

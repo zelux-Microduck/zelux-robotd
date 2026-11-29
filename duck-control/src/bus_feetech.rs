@@ -120,6 +120,7 @@ const PHASE_SPEED_UNIT_FINE: u8 = 1 << 2;
 /// What this backend needs to know that the bus cannot tell it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeetechConfig {
+    pub joint_ids: [u8; NUM_JOINTS],
     /// Explicit native capability, not inferred from a wire protocol.
     pub hd1910_native: bool,
     /// Feetech `P` per unit of the XL330 `position_p_gain` the rest of the daemon thinks in.
@@ -138,6 +139,7 @@ impl Default for FeetechConfig {
     fn default() -> Self {
         Self {
             hd1910_native: false,
+            joint_ids: JOINT_IDS,
             p_scale: 0.16,
             directions: [1.0; NUM_JOINTS],
         }
@@ -174,9 +176,22 @@ impl FeetechConfig {
         }
         Ok(Self {
             hd1910_native: false,
+            joint_ids: JOINT_IDS,
             p_scale,
             directions: out,
         })
+    }
+
+    /// Saved directions remain attached to physical IDs, not to a side label.
+    pub fn with_leg_mapping(mut self, mirrored: bool) -> Self {
+        let next_ids = crate::model::joint_ids(mirrored);
+        if self.joint_ids != next_ids {
+            for index in 0..5 {
+                self.directions.swap(index, index + 10);
+            }
+        }
+        self.joint_ids = next_ids;
+        self
     }
 }
 
@@ -233,7 +248,7 @@ impl FeetechIo {
             Command::Snapshot => {
                 let blocks = self
                     .controller
-                    .sync_read_raw_data(&JOINT_IDS, READ_ADDR, READ_LEN)
+                    .sync_read_raw_data(&self.config.joint_ids, READ_ADDR, READ_LEN)
                     .map_err(|e| IoError::Bus(format!("Studio servo snapshot: {e}")))?;
                 if blocks.len() != JOINT_IDS.len() {
                     return Err(IoError::ShortRead {
@@ -244,15 +259,16 @@ impl FeetechIo {
                 }
                 let torques = self
                     .controller
-                    .sync_read_raw_data(&JOINT_IDS, 40, 1)
+                    .sync_read_raw_data(&self.config.joint_ids, 40, 1)
                     .map_err(|e| IoError::Bus(format!("Studio servo torque snapshot: {e}")))?;
                 if torques.len() != JOINT_IDS.len() || torques.iter().any(|block| block.len() != 1)
                 {
                     return Err(IoError::Bus("short Studio servo torque snapshot".into()));
                 }
                 serde_json::to_vec(&serde_json::json!({
-                    "online": blocks.len(), "ids": JOINT_IDS,
-                    "items": JOINT_IDS.iter().zip(blocks).zip(torques).enumerate().map(|(index, ((&id, raw), torque))| serde_json::json!({"id": id, "model_direction": self.config.directions[index], "raw": raw, "torque": torque[0] != 0})).collect::<Vec<_>>()
+                    "online": blocks.len(), "ids": self.config.joint_ids,
+                    "leg_ids_mirrored": self.config.joint_ids != JOINT_IDS,
+                    "items": self.config.joint_ids.iter().zip(blocks).zip(torques).enumerate().map(|(index, ((&id, raw), torque))| serde_json::json!({"id": id, "model_direction": self.config.directions[index], "raw": raw, "torque": torque[0] != 0})).collect::<Vec<_>>()
                 })).map_err(|e| IoError::Bus(format!("encode servo snapshot: {e}")))
             }
             Command::ReadRegister {
@@ -588,7 +604,9 @@ impl FeetechIo {
     /// closed answers until the next power cycle and then is 1 again, and this is the moment to
     /// find that out rather than the next morning.
     pub fn adopt_replacement(&mut self, id: u8) -> Result<bool> {
-        let name = JOINT_IDS
+        let name = self
+            .config
+            .joint_ids
             .iter()
             .position(|&j| j == id)
             .map(|i| JOINT_NAMES[i])
@@ -656,10 +674,9 @@ impl FeetechIo {
     pub fn present_positions(&mut self) -> Result<[f64; NUM_JOINTS]> {
         let blocks = self
             .controller
-            .sync_read_raw_data(&JOINT_IDS, READ_ADDR, 2)
+            .sync_read_raw_data(&self.config.joint_ids, READ_ADDR, 2)
             .map_err(|e| IoError::Bus(format!("read present positions: {e}")))?;
         if blocks.len() != NUM_JOINTS {
-            self.native.invalidate_velocity();
             return Err(IoError::ShortRead {
                 what: "present positions",
                 expected: NUM_JOINTS,
@@ -927,13 +944,9 @@ impl RobotIo for FeetechIo {
         }
         let blocks = self
             .controller
-            .sync_read_raw_data(&JOINT_IDS, READ_ADDR, READ_LEN)
-            .map_err(|e| {
-                self.native.invalidate_velocity();
-                IoError::Bus(format!("motor sync_read: {e}"))
-            })?;
+            .sync_read_raw_data(&self.config.joint_ids, READ_ADDR, READ_LEN)
+            .map_err(|e| IoError::Bus(format!("motor sync_read: {e}")))?;
         if blocks.len() != NUM_JOINTS {
-            self.native.invalidate_velocity();
             return Err(IoError::ShortRead {
                 what: "sync_read blocks",
                 expected: NUM_JOINTS,
@@ -949,7 +962,6 @@ impl RobotIo for FeetechIo {
         let mut volts = Vec::with_capacity(NUM_JOINTS);
         for (joint, block) in blocks.iter().enumerate() {
             if block.len() != READ_LEN as usize {
-                self.native.invalidate_velocity();
                 return Err(IoError::ShortRead {
                     what: "motor block",
                     expected: READ_LEN as usize,
@@ -962,10 +974,9 @@ impl RobotIo for FeetechIo {
                 self.speed_steps_per_count,
             );
             if self.config.hd1910_native && !valid_native_feedback(&fb) {
-                self.native.invalidate_velocity();
                 return Err(IoError::Bus(format!(
                     "HD1910 {}: invalid feedback; battery sample rejected",
-                    JOINT_IDS[joint]
+                    self.config.joint_ids[joint]
                 )));
             }
             sensors.positions[joint] = fb.position;
@@ -978,11 +989,8 @@ impl RobotIo for FeetechIo {
                 volts.push(fb.volts);
             }
         }
-        if self.config.hd1910_native {
-            sensors.velocities = self
-                .native
-                .delay_velocity(Instant::now(), sensors.velocities);
-        }
+        // Match the HD1910 reference: position and velocity belong to this same
+        // completed feedback block. Do not add a synthetic one-tick velocity delay.
         if !volts.is_empty() {
             self.last_slow_at = Some(Instant::now());
             self.last_slow = Some(SlowSensors {
@@ -1007,7 +1015,7 @@ impl RobotIo for FeetechIo {
             .map(|(&rad, &dir)| studio_goal_bytes(rad_to_raw(rad, dir), 0))
             .collect();
         self.controller
-            .sync_write_raw_data(&JOINT_IDS, GOAL_POSITION_ADDR, &data)
+            .sync_write_raw_data(&self.config.joint_ids, GOAL_POSITION_ADDR, &data)
             .map_err(|e| IoError::Bus(format!("sync_write goal positions: {e}")))
     }
 
@@ -1248,6 +1256,52 @@ mod tests {
         let fine = decode_block(&block(2048, 3, 74, 30, 0), 1.0, 1.0);
         let coarse = decode_block(&block(2048, 3, 74, 30, 0), 1.0, 50.0);
         assert!((coarse.velocity - 50.0 * fine.velocity).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hd1910_current_feedback_can_reverse_or_stop_without_a_history_frame() {
+        for (raw, direction, expected) in [
+            (4, 1.0, 4.0),
+            (0x8004, 1.0, -4.0),
+            (0, 1.0, 0.0),
+            (4, -1.0, -4.0),
+        ] {
+            let feedback = decode_block(&block(2048, raw, 80, 30, 0), direction, 50.0);
+            assert!(
+                (feedback.velocity - expected * 50.0 * std::f64::consts::TAU / 4096.0).abs()
+                    < 1e-12
+            );
+        }
+    }
+
+    #[test]
+    fn mirrored_leg_mapping_keeps_model_slots_and_physical_directions_consistent() {
+        let mut directions = [1; NUM_JOINTS];
+        directions[0] = -1;
+        directions[12] = -1;
+        let normal = FeetechConfig::new(0.16, &directions).unwrap();
+        let mirrored = normal.clone().with_leg_mapping(true);
+        assert_eq!(&mirrored.joint_ids[..5], &[10, 11, 12, 13, 14]);
+        assert_eq!(&mirrored.joint_ids[5..10], &[30, 31, 32, 33, 34]);
+        assert_eq!(&mirrored.joint_ids[10..], &[20, 21, 22, 23, 24]);
+        let mut unique = mirrored.joint_ids;
+        unique.sort();
+        let mut original = JOINT_IDS;
+        original.sort();
+        assert_eq!(unique, original);
+        for logical in 0..NUM_JOINTS {
+            let id = mirrored.joint_ids[logical];
+            let physical = JOINT_IDS.iter().position(|&candidate| candidate == id).unwrap();
+            assert_eq!(mirrored.directions[logical], normal.directions[physical]);
+            // The write and read sides must be inverses on the same physical servo.
+            let target = crate::model::DEFAULT_POSITION[logical];
+            let raw = rad_to_raw(target, mirrored.directions[logical]);
+            let feedback = decode_block(&block(raw, 0, 80, 30, 0), mirrored.directions[logical], 50.0);
+            assert!((feedback.position - target).abs() <= std::f64::consts::TAU / 4096.0);
+        }
+        assert_eq!(normal.clone().with_leg_mapping(false), normal);
+        assert_eq!(mirrored.clone().with_leg_mapping(true), mirrored);
+        assert_eq!(mirrored.with_leg_mapping(false), normal);
     }
 
     /// The daemon's three gains at the default scale: running 200 is the factory 32, and the

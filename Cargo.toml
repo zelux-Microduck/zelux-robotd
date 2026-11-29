@@ -4,6 +4,7 @@
 # docs/design/architecture.md §1. `robotd`, `btd` and `mediad` are all siblings now.
 [workspace]
 resolver = "3"
+exclude = ["vendor/rustypot"]
 members = ["btd", "configd", "duck-ble", "duck-control", "duck-detect", "duck-ether", "duck-ipc-proto", "duckctl", "kinematics", "mediad", "odometry", "pad-imu", "padd", "pet-detect", "sounds", "tof", "updater", "robotctl", "robotd", "robotd-params", "test-support", "uyvy", "xtask"]
 
 # Everything except `duckctl`, and that exception is the whole reason this key exists.
@@ -89,7 +90,11 @@ edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
 
+[patch.crates-io]
+rustypot = { path = "vendor/rustypot" }
+
 [workspace.dependencies]
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = { version = "1", features = ["serde"] }

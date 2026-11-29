@@ -90,7 +90,7 @@ fn permits(call: &proto::Call) -> bool {
         // e-stop and is not one. The `control` channel is reliable and ordered, and the deadman
         // already stops the robot when intents stop arriving — so a stop here does what the button
         // says. It is still not a physical e-stop, and the UI should not imply it is.
-        RobotStop => true,
+        RobotStop | RobotDriverSession(_) => true,
 
         // Sit down, then power off. Same argument as `robot.init`: the peer can see the robot sit,
         // which is the condition BLE could not meet.
@@ -386,6 +386,9 @@ mod tests {
             // In `every_call()`'s order, which is the enum's — the list is a set, and sorting
             // it by hand would be a second thing to get right.
             vec![
+                // Connection-bound lease, on the same Prompt lane as its movement intents.
+                // This targets Robot, not Updater; it grants no updater mutation authority.
+                proto::method::ROBOT_DRIVER_SESSION,
                 // Powering the robot off. Routed since this transport existed: it drops the
                 // session and leaves nothing mid-transition, which is what you offer a robot
                 // that is misbehaving in front of you.

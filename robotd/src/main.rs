@@ -28,6 +28,7 @@ mod sound;
 mod theremin;
 mod trial_safety;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -535,6 +536,13 @@ struct ServoLease {
     last_seen: Instant,
 }
 
+#[derive(Debug, Default)]
+struct DriverLease {
+    owner: Option<String>,
+    /// A released/taken-over peer cannot issue delayed notifications on its old connection.
+    revoked: HashSet<String>,
+}
+
 /// A maintenance lease cannot outlive the IPC connection that owns it. The finite TTL remains a
 /// fallback for a wedged task/process, while ordinary EOF/write errors return control immediately.
 struct ServoConnectionGuard {
@@ -545,23 +553,38 @@ struct ServoConnectionGuard {
 
 impl Drop for ServoConnectionGuard {
     fn drop(&mut self) {
-        let Ok(mut lease) = self.state.servo_session.lock() else {
-            return;
-        };
-        if lease
-            .as_ref()
-            .is_some_and(|active| active.peer == self.peer)
-        {
-            *lease = None;
-            self.state
-                .servo_session_active
-                .store(false, Ordering::Release);
-            if self
-                .state
-                .servo_maintenance_torque_off
-                .swap(false, Ordering::AcqRel)
+        if let Ok(mut lease) = self.state.servo_session.lock() {
+            if lease
+                .as_ref()
+                .is_some_and(|active| active.peer == self.peer)
             {
-                self.intents.request_relax();
+                *lease = None;
+                self.state
+                    .servo_session_active
+                    .store(false, Ordering::Release);
+                if self
+                    .state
+                    .servo_maintenance_torque_off
+                    .swap(false, Ordering::AcqRel)
+                {
+                    self.intents.request_relax();
+                }
+            }
+        }
+        if let Ok(mut lease) = self.state.driver_session.lock() {
+            lease.revoked.remove(&self.peer);
+            // A peer that was taken over is no longer allowed to mutate shared intents as its
+            // old socket closes. Only the current owner may install the disconnect barrier.
+            if lease.owner.as_deref() == Some(&self.peer) {
+                lease.owner = None;
+                self.intents.stop();
+                // Trial disable holds the measured pose; unlike native mode it does not
+                // request HOME. Losing a controller must not keep an unobserved gait running.
+                if self.state.trial_profile {
+                    self.intents.set_enabled(false);
+                }
+                self.intents.clear_head();
+                self.intents.set_pose(intents::PoseIntent::default());
             }
         }
     }
@@ -616,6 +639,8 @@ struct RobotState {
     servo_maintenance: servo_maintenance::ServoMaintenanceQueue,
     /// Active lease suppresses normal control writes until the owner explicitly ends it.
     servo_session: Mutex<Option<ServoLease>>,
+    /// Cross-client movement lease. Unlike websocket-local ownership this also covers `padd`.
+    driver_session: Mutex<DriverLease>,
     servo_session_active: AtomicBool,
     /// Last explicit torque command in the active Studio lease. An explicit OFF must survive
     /// handoff: restore robotd's native RAM snapshot and enter Limp before normal targets resume.
@@ -678,6 +703,8 @@ struct RobotState {
     /// in memory would be reverted before anybody let go of the phone.
     config_path: PathBuf,
     servo_directions: Vec<i8>,
+    leg_ids_mirrored: bool,
+    leg_mapping_pending: AtomicBool,
     servo_protocol: params::BusProtocol,
     /// Whether this robot can make a sound at all: audio enabled, and a bank with wavs in
     /// it. Same job as the `policy_*` fields above — false is "this robot cannot do that",
@@ -788,6 +815,8 @@ impl RobotState {
             started: Instant::now(),
             imu_runtime: imu_runtime_identity(params, config_path),
             servo_directions: params.bus.feetech.directions.clone(),
+            leg_ids_mirrored: params.bus.feetech.leg_ids_mirrored,
+            leg_mapping_pending: AtomicBool::new(false),
             servo_protocol: params.bus.protocol,
             imu_simulated: AtomicBool::new(false),
             ticks: AtomicU64::new(0),
@@ -811,6 +840,7 @@ impl RobotState {
             shutdown: AtomicBool::new(false),
             servo_maintenance: servo_maintenance::ServoMaintenanceQueue::new(),
             servo_session: Mutex::new(None),
+            driver_session: Mutex::new(DriverLease::default()),
             servo_session_active: AtomicBool::new(false),
             servo_maintenance_torque_off: AtomicBool::new(false),
             servo_bus_protocol: match params.bus.protocol {
@@ -1452,7 +1482,8 @@ fn bus_protocol(bus: &params::Bus, profile: params::PolicyProfile) -> Result<Bus
     Ok(match bus.protocol {
         params::BusProtocol::Dynamixel2 => BusProtocol::Dynamixel2,
         params::BusProtocol::FeetechSts => BusProtocol::FeetechSts({
-            let mut config = FeetechConfig::new(bus.feetech.p_scale, &bus.feetech.directions)?;
+            let mut config = FeetechConfig::new(bus.feetech.p_scale, &bus.feetech.directions)?
+                .with_leg_mapping(bus.feetech.leg_ids_mirrored);
             config.hd1910_native = profile == params::PolicyProfile::Hd1910WalkV2;
             config
         }),
@@ -1968,9 +1999,11 @@ async fn control_loop<T: RobotIo>(
         intents.set_enabled(false);
     }
     let mut trial_previous_target = DEFAULT_POSITION;
+    let mut trial_activation: Option<(Instant, [f64; NUM_JOINTS])> = None;
     let mut trial_fault: Option<String> = None;
     let mut trial_homed = false;
     let mut trial_home_samples = 0u32;
+    let mut trial_tracking_report_at = Instant::now();
     let mut battery_gate = trial_safety::BatteryGate::default();
     let mut policy_params = params.policy.clone();
     // Slots running their default because an override would not load. Empty on nearly every
@@ -2376,6 +2409,11 @@ async fn control_loop<T: RobotIo>(
         // still-set `enabled` flag wins — `request_relax` clears that flag, and reading the request
         // first means the order cannot invert.
         match intents.take_power_request() {
+            Some(intents::PowerRequest::Init) if state.leg_mapping_pending.load(Ordering::Acquire) => {
+                intents.set_enabled(false);
+                snapshot.enabled = false;
+                tracing::warn!("initialization ignored until saved leg ID mapping is applied by restart");
+            }
             // The power-off has been asked for and torque is off. Standing the robot up now would
             // hand the poweroff a robot mid-ramp, stiff, which is the outcome the sit exists to
             // avoid.
@@ -2935,8 +2973,12 @@ async fn control_loop<T: RobotIo>(
         if in_limp_fall {
             twist_ema = [0.0; 3];
         }
-        for (ema, target) in twist_ema.iter_mut().zip(twist_target) {
-            slew(ema, target, cmd_alpha);
+        if trial {
+            control::smooth_trial_twist(&mut twist_ema, twist_target, cmd_alpha, snapshot.enabled);
+        } else {
+            for (ema, target) in twist_ema.iter_mut().zip(twist_target) {
+                slew(ema, target, cmd_alpha);
+            }
         }
         for (ema, target) in head_ema.iter_mut().zip(gated.head) {
             slew(ema, target, head_alpha);
@@ -3235,6 +3277,9 @@ async fn control_loop<T: RobotIo>(
             trial_previous_target = hold;
         }
         if driving && !was_driving {
+            if trial {
+                trial_activation = Some((tick_start, trial_previous_target));
+            }
             // Starting fresh: a stale previous action in the observation, or a filter
             // anchored to where the robot was a minute ago, would both show up as a lurch.
             //
@@ -3245,8 +3290,15 @@ async fn control_loop<T: RobotIo>(
             if (trial || reset_on_resume(stopped_driving_at, tick_start))
                 && let Some(controller) = controller.as_mut()
             {
-                controller.reset();
+                if trial {
+                    controller.reset_from_hold(trial_previous_target);
+                } else {
+                    controller.reset();
+                }
             }
+        }
+        if trial && !driving {
+            trial_activation = None;
         }
         if was_driving && !driving {
             stopped_driving_at = Some(tick_start);
@@ -3284,6 +3336,7 @@ async fn control_loop<T: RobotIo>(
             1.0
         };
 
+        let feedback_target = trial_previous_target;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -3320,13 +3373,7 @@ async fn control_loop<T: RobotIo>(
             (true, Some(sensors)) => {
                 let controller = controller.as_mut().expect("driving implies a controller");
                 match controller.step(sensors, &command, snapshot.pose.active, dt, scale_mult) {
-                    Ok(step)
-                        if !trial
-                            || trial_safety::targets_valid(
-                                &step.targets,
-                                &trial_previous_target,
-                            ) =>
-                    {
+                    Ok(step) if !trial => {
                         (
                             step.targets,
                             step.gain,
@@ -3335,18 +3382,47 @@ async fn control_loop<T: RobotIo>(
                             step.label,
                         )
                     }
-                    Ok(_) => {
-                        intents.set_enabled(false);
-                        trial_fault = Some("target envelope exceeded".into());
-                        tracing::error!(
-                            "trial target envelope exceeded; explicit re-enable required"
-                        );
-                        (
-                            coast.known_positions(hold),
-                            policy_cfg.gain,
-                            false,
-                            "trial_fault".into(),
-                        )
+                    Ok(step) => {
+                        // Reject non-finite model proposals before startup easing can
+                        // obscure their origin. No extra home-offset envelope is applied.
+                        let proposal_fault =
+                            trial_safety::target_violation(&step.targets, &step.targets);
+                        let targets = trial_activation
+                            .map(|(started, anchor)| {
+                                trial_safety::activation_ramp_targets(
+                                    &step.targets,
+                                    &anchor,
+                                    tick_start.saturating_duration_since(started),
+                                )
+                            })
+                            .unwrap_or(step.targets);
+                        let violation = proposal_fault.or_else(|| {
+                            trial_safety::target_violation(&targets, &trial_previous_target)
+                        });
+                        if let Some(detail) = violation {
+                            intents.set_enabled(false);
+                            trial_fault = Some(format!("target envelope exceeded: {detail}"));
+                            tracing::error!(
+                                %detail,
+                                rejected_targets = ?step.targets,
+                                ramped_targets = ?targets,
+                                previous_targets = ?trial_previous_target,
+                                "trial target envelope exceeded; explicit re-enable required"
+                            );
+                            (
+                                coast.known_positions(hold),
+                                policy_cfg.gain,
+                                false,
+                                "trial_fault".into(),
+                            )
+                        } else {
+                            (
+                                targets,
+                                step.gain,
+                                step.busy || command.twist_magnitude() > 0.0,
+                                step.label,
+                            )
+                        }
                     }
                     Err(e) => {
                         if trial {
@@ -3561,6 +3637,31 @@ async fn control_loop<T: RobotIo>(
                 duck_control::model::mouth_target(snapshot.mouth);
         }
 
+        // Compare fresh feedback with the PREVIOUS command, not the command computed
+        // from that feedback on this tick. Report only; a tracking error alone is not
+        // evidence that increasing gain or changing the hardware contract is safe.
+        if trial
+            && driving
+            && fresh.is_some()
+            && tick_start.duration_since(trial_tracking_report_at) >= Duration::from_secs(1)
+        {
+            trial_tracking_report_at = tick_start;
+            if let Some(measured) = sensors.as_ref() {
+                let errors = trial_safety::tracking_errors(&feedback_target, &measured.positions);
+                tracing::info!(
+                    requested = ?snapshot.command.twist,
+                    applied = ?command.twist,
+                    previous_targets = ?feedback_target,
+                    targets = ?targets,
+                    positions = ?measured.positions,
+                    errors_rad = ?errors,
+                    joint_ids = ?duck_control::model::joint_ids(state.leg_ids_mirrored),
+                    policy = %policy_label,
+                    "trial joint tracking diagnostic; errors are not a hardware diagnosis"
+                );
+            }
+        }
+
         // Studio maintenance is executed only by the bus-owning control loop.
         let mut maintenance_command_executed = false;
         if let Some(request) = state.servo_maintenance.try_next() {
@@ -3669,7 +3770,11 @@ async fn control_loop<T: RobotIo>(
                     && !trial_safety::targets_valid(&targets, &trial_previous_target)
                 {
                     intents.set_enabled(false);
-                    trial_fault = Some("final target envelope exceeded".into());
+                    let detail = trial_safety::target_violation(&targets, &trial_previous_target)
+                        .expect("rejected target has a violation");
+                    tracing::error!(%detail, rejected_targets = ?targets,
+                        "final target envelope exceeded");
+                    trial_fault = Some(format!("final target envelope exceeded: {detail}"));
                     targets = coast.known_positions(hold);
                 }
                 match safety.apply(targets, hold, gain) {
@@ -3726,6 +3831,7 @@ async fn control_loop<T: RobotIo>(
             && let Some(sensors) = sensors.as_ref()
         {
             let _ = state.state_tx.send(proto::RobotState {
+                leg_ids_mirrored: state.leg_ids_mirrored,
                 t: state.started.elapsed().as_secs_f64(),
                 movement: proto::MoveState {
                     requested: snapshot.command.twist,
@@ -4226,23 +4332,7 @@ async fn handle(
         // useful to say about a velocity that is superseded 20 ms later.
         let Some(id) = request.id.clone() else {
             if let Ok(call) = call {
-                if matches!(
-                    call,
-                    proto::Call::RobotDo(_)
-                        | proto::Call::RobotSound(_)
-                        | proto::Call::ChoraleHeard(_)
-                        | proto::Call::RobotMove(_)
-                        | proto::Call::RobotHead(_)
-                        | proto::Call::RobotPose(_)
-                        | proto::Call::RobotMouth(_)
-                        | proto::Call::RobotTheremin(_)
-                        | proto::Call::RobotChorale(_)
-                        | proto::Call::RobotShutdown
-                ) && state.servo_session_active.load(Ordering::Acquire)
-                {
-                    continue;
-                }
-                apply_intent(&state, &intents, &call);
+                apply_notification_with_peer(&state, &intents, &connection_id, &call);
             }
             continue;
         };
@@ -4899,6 +4989,28 @@ fn servo_directions_request(
     }
     match p {
         ServoDirectionsParams::Status {} => {}
+        ServoDirectionsParams::MirrorLegs {
+            mirrored,
+            expected_mirrored,
+            expected,
+            confirmed,
+        } => {
+            if !confirmed {
+                return refused("operator confirmation is required".into());
+            }
+            if let Err(reason) = mapping_change_allowed(state) {
+                return refused(reason);
+            }
+            if let Err(reason) = params::edit::set_leg_id_mapping(
+                &state.config_path,
+                *mirrored,
+                *expected_mirrored,
+                expected,
+            ) {
+                return refused(reason);
+            }
+            state.leg_mapping_pending.store(*mirrored != state.leg_ids_mirrored, Ordering::Release);
+        }
         ServoDirectionsParams::Save {
             servo_id,
             direction,
@@ -4920,6 +5032,7 @@ fn servo_directions_request(
         ServoDirectionsParams::Restart {
             expected,
             confirmed,
+            expected_leg_ids_mirrored,
         } => {
             if !confirmed {
                 return refused("operator confirmation is required".into());
@@ -4927,7 +5040,22 @@ fn servo_directions_request(
             if &parsed.bus.feetech.directions != expected {
                 return refused("servo directions changed; refresh before restarting".into());
             }
-            if parsed.bus.feetech.directions == state.servo_directions {
+            if expected_leg_ids_mirrored
+                .is_some_and(|expected| expected != parsed.bus.feetech.leg_ids_mirrored)
+            {
+                return refused("leg ID mapping changed; refresh before restarting".into());
+            }
+            if parsed.bus.feetech.leg_ids_mirrored != state.leg_ids_mirrored {
+                if expected_leg_ids_mirrored.is_none() {
+                    return refused("pending leg mapping must be explicitly confirmed".into());
+                }
+                if let Err(reason) = mapping_change_allowed(state) {
+                    return refused(reason);
+                }
+            }
+            if parsed.bus.feetech.directions == state.servo_directions
+                && parsed.bus.feetech.leg_ids_mirrored == state.leg_ids_mirrored
+            {
                 return refused("no pending servo directions to apply".into());
             }
             let safe = state.safe_to_restart();
@@ -4956,18 +5084,96 @@ fn servo_directions_request(
             return serde_json::json!({"accepted": true, "restart_requested": true});
         }
     }
-    let saved = match params::Params::load(&state.config_path, false) {
-        Ok(parsed) => parsed.bus.feetech.directions,
+    let saved_config = match params::Params::load(&state.config_path, false) {
+        Ok(parsed) => parsed.bus.feetech,
         Err(error) => return refused(format!("cannot confirm saved servo directions: {error}")),
     };
+    let saved = saved_config.directions;
     serde_json::json!({"accepted": true, "schema": "zelux.servo-directions/v1",
+        "instance_id": state.imu_runtime.instance_id,
         "ids": IDS, "saved": saved, "runtime": state.servo_directions,
-        "pending_restart": saved != state.servo_directions})
+        "mapping_change_safe": mapping_change_allowed(state).is_ok(),
+        "leg_mapping": {"saved": saved_config.leg_ids_mirrored, "runtime": state.leg_ids_mirrored,
+            "joint_ids": duck_control::model::joint_ids(state.leg_ids_mirrored)},
+        "pending_restart": saved != state.servo_directions || saved_config.leg_ids_mirrored != state.leg_ids_mirrored})
+}
+
+fn mapping_change_allowed(state: &RobotState) -> Result<(), String> {
+    let safe = state.safe_to_restart();
+    if !safe.safe {
+        return Err(safe.reason.unwrap_or_else(|| "robotd is busy".into()));
+    }
+    if state.driver_session.lock().map_err(|_| "driver session lock poisoned")?.owner.is_some() {
+        return Err("exit driving before changing leg ID mapping".into());
+    }
+    let execution = state
+        .execution
+        .load_full()
+        .ok_or("confirmed torque OFF required; relax first")?;
+    if execution.policy_enabled
+        || execution.state != "limp"
+        || execution.fault.is_some()
+        || execution
+            .driver
+            .as_ref()
+            .is_none_or(|d| d.armed || d.restore_pending)
+        || (state.started.elapsed().as_micros() as u64)
+            .saturating_sub(state.last_tick_us.load(Ordering::Relaxed))
+            > 250_000
+    {
+        return Err("stop driving and confirm torque OFF before changing leg ID mapping".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod servo_direction_tests {
     use super::*;
+    #[test]
+    fn leg_mapping_is_revision_checked_persistent_and_requires_confirmed_relax() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let mut params = Params::default();
+        params.bus.imu.source = params::ImuSourceKind::Embedded;
+        params.bus.protocol = params::BusProtocol::FeetechSts;
+        params.bus.feetech.directions[0] = -1;
+        std::fs::write(&path, toml::to_string(&params).unwrap()).unwrap();
+        let state = RobotState::new(&params, &path, false, false);
+        state.imu_simulated.store(false, Ordering::Relaxed);
+        let expected = params.bus.feetech.directions.clone();
+        let mirror = proto::ServoDirectionsParams::MirrorLegs {
+            mirrored: true, expected_mirrored: false, expected: expected.clone(), confirmed: true,
+        };
+        assert_eq!(servo_directions_request(&mirror, &state)["accepted"], false);
+        let execution = serde_json::from_value(serde_json::json!({
+            "profile": "hd1910-walk-v2", "policy_enabled": false, "state": "limp", "fault": null,
+            "action_scale": 1.0, "head_lowpass": 0.5, "legs_lowpass": 0.7,
+            "driver": {"contract": "hd1910-native-ram-v1", "speed_steps_per_count": 50.0,
+                "armed": false, "restore_pending": false, "required_p_register": 50,
+                "required_p": 5, "required_d": 0, "required_torque_limit": 1000},
+            "battery_raw_v": null, "battery_age_ms": null
+        })).unwrap();
+        state.execution.store(Some(Arc::new(execution)));
+        let saved = servo_directions_request(&mirror, &state);
+        assert_eq!(saved["accepted"], true);
+        assert_eq!(saved["leg_mapping"]["runtime"], false);
+        assert_eq!(saved["leg_mapping"]["saved"], true);
+        assert_eq!(saved["pending_restart"], true);
+        assert!(state.leg_mapping_pending.load(Ordering::Acquire));
+        assert_eq!(servo_directions_request(&mirror, &state)["accepted"], false, "stale toggle cannot silently toggle again");
+        let loaded = Params::load(&path, false).unwrap();
+        assert!(loaded.bus.feetech.leg_ids_mirrored);
+        assert_eq!(loaded.bus.feetech.directions, expected, "directions stay with physical IDs");
+        let restarted = RobotState::new(&loaded, &path, false, false);
+        let status = servo_directions_request(&proto::ServoDirectionsParams::Status {}, &restarted);
+        assert_eq!(status["leg_mapping"]["runtime"], true);
+        assert_eq!(status["pending_restart"], false);
+        assert!(status["leg_mapping"]["joint_ids"].as_array().unwrap().starts_with(&[serde_json::json!(10), serde_json::json!(11)]));
+        assert!(params::edit::set_leg_id_mapping(&path, false, true, &expected).is_ok());
+        let restored = Params::load(&path, false).unwrap();
+        assert!(!restored.bus.feetech.leg_ids_mirrored);
+        assert_eq!(restored.bus.feetech.directions, expected);
+    }
     #[test]
     fn saves_correct_id_without_live_direction_change_and_refuses_stale_or_unsafe_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -5007,6 +5213,7 @@ mod servo_direction_tests {
         let status = servo_directions_request(&proto::ServoDirectionsParams::Status {}, &restarted);
         assert_eq!(status["pending_restart"], false);
         let stale = proto::ServoDirectionsParams::Restart {
+            expected_leg_ids_mirrored: None,
             expected: vec![1; 15],
             confirmed: true,
         };
@@ -5014,6 +5221,7 @@ mod servo_direction_tests {
         state.servo_session_active.store(true, Ordering::Release);
         let expected = Params::load(&path, true).unwrap().bus.feetech.directions;
         let busy = proto::ServoDirectionsParams::Restart {
+            expected_leg_ids_mirrored: None,
             expected,
             confirmed: true,
         };
@@ -5271,6 +5479,21 @@ fn dispatch_servo_session(
                     proto::Error::new(proto::code::BUSY, reason),
                 );
             }
+            // Serialize maintenance takeover with driver claims. A driver arriving after this
+            // guard is released observes `servo_session_active`; an existing driver is revoked
+            // before maintenance is made visible.
+            let mut driver_lease = match state.driver_session.lock() {
+                Ok(lease) => lease,
+                Err(_) => {
+                    return proto::Response::err(
+                        Some(id),
+                        proto::Error::new(
+                            proto::code::INTERNAL_ERROR,
+                            "driver session lock is poisoned",
+                        ),
+                    );
+                }
+            };
             match state.servo_session.lock() {
                 Ok(mut slot) => {
                     if slot
@@ -5303,6 +5526,12 @@ fn dispatch_servo_session(
                     }
                     match new_servo_session_id() {
                         Ok(session_id) => {
+                            if let Some(owner) = driver_lease.owner.take() {
+                                driver_lease.revoked.insert(owner);
+                            }
+                            intents.stop();
+                            intents.clear_head();
+                            intents.set_pose(intents::PoseIntent::default());
                             *slot = Some(ServoLease {
                                 id: session_id.clone(),
                                 peer: peer.to_owned(),
@@ -5419,6 +5648,161 @@ fn new_servo_session_id() -> Result<String, String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+fn is_driver_control_call(call: &proto::Call) -> bool {
+    matches!(
+        call,
+        proto::Call::RobotMove(_)
+            | proto::Call::RobotHead(_)
+            | proto::Call::RobotPose(_)
+            | proto::Call::RobotMouth(_)
+            | proto::Call::RobotLook(_)
+            | proto::Call::RobotStop
+            | proto::Call::RobotEnable(_)
+            | proto::Call::RobotInit
+            | proto::Call::RobotDo(_)
+            | proto::Call::RobotSetMode(_)
+    )
+}
+
+fn take_driver_session(lease: &mut DriverLease, peer: &str, intents: &Intents) {
+    if lease.owner.as_deref() != Some(peer) {
+        if let Some(previous) = lease.owner.replace(peer.to_owned()) {
+            lease.revoked.insert(previous);
+        }
+        lease.revoked.remove(peer);
+    }
+    // Explicit reacquisition on the same socket is also an entry-to-drive barrier.
+    // Preserve ordinary stop semantics; only this lifecycle transition clears modes.
+    intents.stop();
+    intents.clear_head();
+    intents.set_pose(intents::PoseIntent::default());
+}
+
+fn driver_session_request(
+    state: &RobotState,
+    intents: &Intents,
+    peer: Option<&str>,
+    params: proto::DriverSessionParams,
+) -> Result<proto::IntentResult, proto::Error> {
+    let peer = peer.ok_or_else(|| {
+        proto::Error::new(
+            proto::code::PERMISSION_DENIED,
+            "driver session requires a socket peer",
+        )
+    })?;
+    let mut lease = state.driver_session.lock().map_err(|_| {
+        proto::Error::new(proto::code::INTERNAL_ERROR, "driver session lock poisoned")
+    })?;
+    if state.servo_session_active.load(Ordering::Acquire) {
+        return Err(proto::Error::new(
+            proto::code::BUSY,
+            "robot control is leased to a Studio servo-maintenance session",
+        ));
+    }
+    if params.on {
+        if lease.revoked.contains(peer) {
+            return Err(proto::Error::new(
+                proto::code::BUSY,
+                "revoked driver connection cannot reacquire; open a new connection",
+            ));
+        }
+        take_driver_session(&mut lease, peer, intents);
+        Ok(proto::IntentResult::accepted())
+    } else if lease.owner.as_deref() == Some(peer) {
+        lease.owner = None;
+        lease.revoked.insert(peer.to_owned());
+        intents.stop();
+        if state.trial_profile {
+            intents.set_enabled(false);
+        }
+        intents.clear_head();
+        intents.set_pose(intents::PoseIntent::default());
+        Ok(proto::IntentResult::accepted())
+    } else if lease.revoked.contains(peer) {
+        // Cleanup may arrive after a safety override or a newer owner has already revoked this
+        // connection. Make that release idempotent without touching the current owner's intents.
+        Ok(proto::IntentResult::accepted())
+    } else {
+        Err(proto::Error::new(
+            proto::code::PERMISSION_DENIED,
+            "driver session is not owned by this connection",
+        ))
+    }
+}
+
+fn driver_control_guard<'a>(
+    state: &'a RobotState,
+    peer: Option<&str>,
+) -> Result<std::sync::MutexGuard<'a, DriverLease>, proto::Error> {
+    let lease = state.driver_session.lock().map_err(|_| {
+        proto::Error::new(proto::code::INTERNAL_ERROR, "driver session lock poisoned")
+    })?;
+    if state.servo_session_active.load(Ordering::Acquire) {
+        return Err(proto::Error::new(
+            proto::code::BUSY,
+            "robot control is leased to a Studio servo-maintenance session",
+        ));
+    }
+    if peer.is_some_and(|peer| lease.revoked.contains(peer))
+        || lease
+            .owner
+            .as_deref()
+            .is_some_and(|owner| Some(owner) != peer)
+    {
+        return Err(proto::Error::new(
+            proto::code::BUSY,
+            "robot movement is leased to another controller or this connection was revoked",
+        ));
+    }
+    Ok(lease)
+}
+
+fn servo_maintenance_blocks(call: &proto::Call) -> bool {
+    matches!(
+        call,
+        proto::Call::RobotMove(_)
+            | proto::Call::RobotHead(_)
+            | proto::Call::RobotPose(_)
+            | proto::Call::RobotMouth(_)
+            | proto::Call::RobotLook(_)
+            | proto::Call::RobotStop
+            | proto::Call::RobotSound(_)
+            | proto::Call::RobotTheremin(_)
+            | proto::Call::RobotChorale(_)
+            | proto::Call::RobotSetMode(_)
+            | proto::Call::RobotLoadPolicy(_)
+            | proto::Call::RobotRestartImu(_)
+            | proto::Call::RobotShutdown
+            | proto::Call::RobotEnable(_)
+            | proto::Call::RobotInit
+            | proto::Call::RobotRelax
+            | proto::Call::RobotRebootMotors(_)
+            | proto::Call::RobotDo(_)
+    )
+}
+
+/// Apply one-way continuous intents under the same maintenance and driver gates as RPCs.
+/// A notification cannot report a refusal, so reject it before changing shared intent slots.
+fn apply_notification_with_peer(
+    state: &RobotState,
+    intents: &Intents,
+    peer: &str,
+    call: &proto::Call,
+) -> bool {
+    if servo_maintenance_blocks(call) && state.servo_session_active.load(Ordering::Acquire) {
+        return false;
+    }
+    let _driver_guard = if is_driver_control_call(call) {
+        match driver_control_guard(state, Some(peer)) {
+            Ok(guard) => Some(guard),
+            Err(_) => return false,
+        }
+    } else {
+        None
+    };
+    apply_intent(state, intents, call)
+}
+
 #[cfg(test)]
 fn dispatch(
     state: &RobotState,
@@ -5436,29 +5820,21 @@ fn dispatch_with_peer(
     call: &proto::Call,
     peer: Option<&str>,
 ) -> proto::Response {
-    if state.servo_session_active.load(Ordering::Relaxed)
-        && matches!(
-            call,
-            proto::Call::RobotMove(_)
-                | proto::Call::RobotHead(_)
-                | proto::Call::RobotPose(_)
-                | proto::Call::RobotMouth(_)
-                | proto::Call::RobotLook(_)
-                | proto::Call::RobotStop
-                | proto::Call::RobotSound(_)
-                | proto::Call::RobotTheremin(_)
-                | proto::Call::RobotChorale(_)
-                | proto::Call::RobotSetMode(_)
-                | proto::Call::RobotLoadPolicy(_)
-                | proto::Call::RobotRestartImu(_)
-                | proto::Call::RobotShutdown
-                | proto::Call::RobotEnable(_)
-                | proto::Call::RobotInit
-                | proto::Call::RobotRelax
-                | proto::Call::RobotRebootMotors(_)
-                | proto::Call::RobotDo(_)
-        )
-    {
+    if state.leg_mapping_pending.load(Ordering::Acquire)
+        && (matches!(call, proto::Call::RobotInit
+            | proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true }))
+            || matches!(call, proto::Call::RobotEnable(params) if params.on || params.toggle)) {
+        return proto::Response::ok(Some(id), &proto::IntentResult::refused(
+            "apply saved leg ID mapping by restarting robotd before initializing or driving"));
+    }
+    if let proto::Call::RobotDriverSession(params) = call {
+        return match driver_session_request(state, intents, peer, *params) {
+            Ok(result) => proto::Response::ok(Some(id), &result),
+            Err(error) => proto::Response::err(Some(id), error),
+        };
+    }
+
+    if servo_maintenance_blocks(call) && state.servo_session_active.load(Ordering::Relaxed) {
         return proto::Response::err(
             Some(id),
             proto::Error::new(
@@ -5468,7 +5844,44 @@ fn dispatch_with_peer(
         );
     }
 
-    match call {
+    // Relax overrides the driver lease, but never the maintenance bus owner. Serialize the
+    // check, revocation, and queued safety action with maintenance acquisition and driver claims.
+    let driver_guard = if matches!(call, proto::Call::RobotRelax) {
+        let mut guard = match state.driver_session.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(proto::code::INTERNAL_ERROR, "driver session lock poisoned"),
+                );
+            }
+        };
+        if state.servo_session_active.load(Ordering::Acquire) {
+            return proto::Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::BUSY,
+                    "robot control is leased to a Studio servo-maintenance session",
+                ),
+            );
+        }
+        if let Some(owner) = guard.owner.take() {
+            guard.revoked.insert(owner);
+            intents.stop();
+            intents.clear_head();
+            intents.set_pose(intents::PoseIntent::default());
+        }
+        Some(guard)
+    } else if is_driver_control_call(call) {
+        match driver_control_guard(state, peer) {
+            Ok(guard) => Some(guard),
+            Err(error) => return proto::Response::err(Some(id), error),
+        }
+    } else {
+        None
+    };
+
+    let response = match call {
         proto::Call::RobotMove(_)
         | proto::Call::RobotHead(_)
         | proto::Call::RobotPose(_)
@@ -5927,7 +6340,9 @@ fn dispatch_with_peer(
                 format!("{} is not served by robotd", other.method()),
             ),
         ),
-    }
+    };
+    drop(driver_guard);
+    response
 }
 
 async fn write_line<T: serde::Serialize>(
@@ -6143,6 +6558,12 @@ mod tests {
         );
         let intents = Intents::new();
         let id = || proto::Id::Number(1);
+        let driver = proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true });
+        assert!(
+            dispatch_with_peer(&state, &intents, id(), &driver, Some("uid:driver"))
+                .error
+                .is_none()
+        );
         let begin =
             proto::Call::RobotServoSession(proto::ServoSessionParams::Begin { supported: false });
         let first =
@@ -6150,6 +6571,7 @@ mod tests {
         let first: proto::ServoSessionResult = first.result_as().unwrap();
         let token = first.session_id.unwrap();
         assert_eq!(first.bus_protocol.as_deref(), Some("dynamixel2"));
+        assert_eq!(state.driver_session.lock().unwrap().owner, None);
         assert!(
             !intents.enabled(),
             "maintenance must not preserve an active gait"
@@ -6207,6 +6629,216 @@ mod tests {
             intents.take_power_request(),
             None,
             "handoff without an explicit Studio torque-off must not request relax"
+        );
+        let delayed_move = proto::Call::RobotMove(proto::MoveParams {
+            vx: 0.1,
+            vy: 0.0,
+            vyaw: 0.0,
+        });
+        assert_eq!(
+            dispatch_with_peer(&state, &intents, id(), &delayed_move, Some("uid:driver"))
+                .error
+                .unwrap()
+                .code,
+            proto::code::BUSY,
+            "maintenance takeover must permanently revoke the prior driver peer"
+        );
+    }
+
+    #[test]
+    fn driver_session_takeover_rejects_old_peer_and_release_is_a_stale_intent_barrier() {
+        let (_dir, state) = state_over("");
+        let intents = Arc::new(Intents::new());
+        let id = || proto::Id::Number(1);
+        let begin = || proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true });
+        let first = dispatch_with_peer(&state, &intents, id(), &begin(), Some("uid:first"));
+        assert!(first.error.is_none());
+
+        intents.set_pose(intents::PoseIntent {
+            body: [0.1, 0.2, 0.3],
+            active: true,
+        });
+        intents.set_head([0.1, 0.2, 0.3, 0.4]);
+        let second = dispatch_with_peer(&state, &intents, id(), &begin(), Some("uid:second"));
+        assert!(
+            second.error.is_none(),
+            "explicit acquisition permits takeover"
+        );
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert_eq!(intents.snapshot().pose, intents::PoseIntent::default());
+        assert_eq!(intents.snapshot().command.head, [0.0; 4]);
+
+        let late_acquire = dispatch_with_peer(&state, &intents, id(), &begin(), Some("uid:first"));
+        assert_eq!(
+            late_acquire.error.unwrap().code,
+            proto::code::BUSY,
+            "revoked connection cannot revive ownership with a delayed acquire"
+        );
+
+        let stale_move = proto::Call::RobotMove(proto::MoveParams {
+            vx: 0.2,
+            vy: 0.0,
+            vyaw: 0.0,
+        });
+        let refused = dispatch_with_peer(&state, &intents, id(), &stale_move, Some("uid:first"));
+        assert_eq!(refused.error.unwrap().code, proto::code::BUSY);
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert!(!apply_notification_with_peer(
+            &state,
+            &intents,
+            "uid:first",
+            &stale_move
+        ));
+        assert_eq!(
+            intents.snapshot().command.twist,
+            [0.0; 3],
+            "a delayed one-way notification must be rejected before writing intent"
+        );
+
+        let accepted = dispatch_with_peer(&state, &intents, id(), &stale_move, Some("uid:second"));
+        assert!(accepted.error.is_none());
+        assert_eq!(intents.snapshot().command.twist, [0.2, 0.0, 0.0]);
+        intents.set_pose(intents::PoseIntent {
+            body: [0.03, 0.02, 0.01],
+            active: true,
+        });
+        intents.set_head([0.4, 0.3, 0.2, 0.1]);
+
+        // A socket-close guard from a superseded controller must not clear the current
+        // controller's command or pose. This is the delayed-disconnect race seen with tabs.
+        let old_owner_release =
+            proto::Call::RobotDriverSession(proto::DriverSessionParams { on: false });
+        assert!(
+            dispatch_with_peer(
+                &state,
+                &intents,
+                id(),
+                &old_owner_release,
+                Some("uid:first")
+            )
+            .error
+            .is_none(),
+            "release from a previously revoked connection is an idempotent cleanup"
+        );
+        assert_eq!(intents.snapshot().command.twist, [0.2, 0.0, 0.0]);
+        assert_eq!(
+            state.driver_session.lock().unwrap().owner.as_deref(),
+            Some("uid:second")
+        );
+
+        let delayed_old_close = ServoConnectionGuard {
+            state: Arc::clone(&state),
+            intents: intents.clone(),
+            peer: "uid:first".into(),
+        };
+        drop(delayed_old_close);
+        assert_eq!(intents.snapshot().command.twist, [0.2, 0.0, 0.0]);
+        assert_eq!(intents.snapshot().pose.body, [0.03, 0.02, 0.01]);
+        assert_eq!(intents.snapshot().command.head, [0.4, 0.3, 0.2, 0.1]);
+        assert_eq!(
+            state.driver_session.lock().unwrap().owner.as_deref(),
+            Some("uid:second")
+        );
+
+        assert!(
+            dispatch_with_peer(&state, &intents, id(), &begin(), Some("uid:second"))
+                .error
+                .is_none()
+        );
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert_eq!(intents.snapshot().pose, intents::PoseIntent::default());
+        assert_eq!(
+            intents.snapshot().command.head,
+            [0.0; 4],
+            "same-owner explicit re-entry also clears previously latched modes"
+        );
+
+        let current_owner_close = ServoConnectionGuard {
+            state: Arc::clone(&state),
+            intents: Arc::clone(&intents),
+            peer: "uid:second".into(),
+        };
+        drop(current_owner_close);
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert_eq!(intents.snapshot().pose, intents::PoseIntent::default());
+        assert_eq!(intents.snapshot().command.head, [0.0; 4]);
+        assert_eq!(state.driver_session.lock().unwrap().owner, None);
+        // EOF retires the peer identity; there is no live socket on which another
+        // message can arrive. Do not retain unbounded tombstones for closed sockets.
+        assert!(
+            !state
+                .driver_session
+                .lock()
+                .unwrap()
+                .revoked
+                .contains("uid:second")
+        );
+    }
+
+    #[test]
+    fn robot_stop_clears_velocity_without_clearing_body_pose_and_relax_overrides_driver_lease() {
+        let (_dir, state) = state_over("");
+        let intents = Intents::new();
+        let id = || proto::Id::Number(1);
+        let begin = proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true });
+        assert!(
+            dispatch_with_peer(&state, &intents, id(), &begin, Some("uid:owner"))
+                .error
+                .is_none()
+        );
+        intents.set_pose(intents::PoseIntent {
+            body: [0.01, 0.02, 0.03],
+            active: true,
+        });
+        let move_call = proto::Call::RobotMove(proto::MoveParams {
+            vx: 0.2,
+            vy: 0.0,
+            vyaw: 0.0,
+        });
+        assert!(
+            dispatch_with_peer(&state, &intents, id(), &move_call, Some("uid:owner"))
+                .error
+                .is_none()
+        );
+        assert!(
+            dispatch_with_peer(
+                &state,
+                &intents,
+                id(),
+                &proto::Call::RobotStop,
+                Some("uid:owner")
+            )
+            .error
+            .is_none()
+        );
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert_eq!(
+            intents.snapshot().pose.body,
+            [0.01, 0.02, 0.03],
+            "parking must not implicitly clear a separately-owned body mode"
+        );
+
+        let relax = dispatch_with_peer(
+            &state,
+            &intents,
+            id(),
+            &proto::Call::RobotRelax,
+            Some("uid:safety-client"),
+        );
+        assert!(relax.error.is_none(), "relax overrides driver ownership");
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Relax)
+        );
+        assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+        assert_eq!(intents.snapshot().pose, intents::PoseIntent::default());
+        assert_eq!(
+            dispatch_with_peer(&state, &intents, id(), &move_call, Some("uid:owner"))
+                .error
+                .unwrap()
+                .code,
+            proto::code::BUSY,
+            "the previous owner cannot restore motion after relax"
         );
     }
 

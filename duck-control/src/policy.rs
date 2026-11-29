@@ -308,9 +308,12 @@ impl Policy {
     /// Separate from [`Self::infer`] because the caller needs the same answer to decide
     /// gains and action scale, and asking twice must not be able to disagree.
     pub fn will_stand(&self, twist_magnitude: f64) -> bool {
-        self.stand.is_some()
-            && !self.standing_disabled
-            && twist_magnitude <= self.standing_threshold
+        select_standing(
+            self.stand.is_some(),
+            self.standing_disabled,
+            twist_magnitude,
+            self.standing_threshold,
+        )
     }
 
     pub fn has_standing(&self) -> bool {
@@ -702,6 +705,10 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     })
 }
 
+fn select_standing(has_stand: bool, disabled: bool, magnitude: f64, threshold: f64) -> bool {
+    has_stand && !disabled && magnitude <= threshold
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +718,28 @@ mod tests {
     #[test]
     fn the_standing_threshold_matches_the_prototype() {
         assert_eq!(DEFAULT_STANDING_THRESHOLD, 0.05);
+        assert!(select_standing(
+            true,
+            false,
+            0.05,
+            DEFAULT_STANDING_THRESHOLD
+        ));
+        assert!(!select_standing(
+            true,
+            false,
+            0.050001,
+            DEFAULT_STANDING_THRESHOLD
+        ));
+        assert!(
+            !select_standing(true, true, 0.05, DEFAULT_STANDING_THRESHOLD),
+            "walk-v2 disables automatic standing selection even at the trial cap"
+        );
+        assert!(!select_standing(
+            false,
+            false,
+            0.05,
+            DEFAULT_STANDING_THRESHOLD
+        ));
     }
 
     /// A bundle without a standing policy must never select one. Slice 2 can ship a single

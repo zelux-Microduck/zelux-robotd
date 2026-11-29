@@ -4712,6 +4712,7 @@ mod tests {
 
     fn a_state() -> proto::RobotState {
         proto::RobotState {
+            leg_ids_mirrored: false,
             t: 1.0,
             movement: proto::MoveState {
                 requested: [0.0; 3],

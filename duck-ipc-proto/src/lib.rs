@@ -366,7 +366,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v38: servo begin explicitly confirms physical support for pre-home maintenance.
 /// v39: servo maintenance provides model directions and compare-and-set center offsets.
 /// v40: robot.servoDirections provides persistent, revision-checked software direction management.
-pub const API_VERSION: u32 = 42;
+/// v43: connection-owned robot.driverSession arbitrates web and physical controllers.
+pub const API_VERSION: u32 = 43;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -526,6 +527,8 @@ pub mod method {
     pub const ROBOT_SESSION_ACTIVE: &str = "robot.remoteSessionActive";
     /// Acquire/query/release a Studio servo-maintenance lease; robotd remains bus owner.
     pub const ROBOT_SERVO_SESSION: &str = "robot.servoSession";
+    /// Claim/release the connection-bound owner of robot movement intents.
+    pub const ROBOT_DRIVER_SESSION: &str = "robot.driverSession";
 
     // ── intents ──────────────────────────────────────────────────────────────
     //
@@ -941,6 +944,8 @@ pub enum Call {
     RobotRemoteSessionActive,
     /// Studio maintenance lease and typed operations, executed by the control-thread bus owner.
     RobotServoSession(ServoSessionParams),
+    /// Connection-bound exclusive ownership of movement intents shared by Studio and padd.
+    RobotDriverSession(DriverSessionParams),
 
     // ── intents ──────────────────────────────────────────────────────────────
     /// Continuous. Send as a notification.
@@ -1135,6 +1140,7 @@ impl Call {
             Call::RobotModelApi => method::ROBOT_MODEL_API,
             Call::RobotRemoteSessionActive => method::ROBOT_SESSION_ACTIVE,
             Call::RobotServoSession(_) => method::ROBOT_SERVO_SESSION,
+            Call::RobotDriverSession(_) => method::ROBOT_DRIVER_SESSION,
             Call::RobotMove(_) => method::ROBOT_MOVE,
             Call::RobotHead(_) => method::ROBOT_HEAD,
             Call::RobotLook(_) => method::ROBOT_LOOK,
@@ -1221,6 +1227,7 @@ impl Call {
                 | Call::RobotServoDirections(_)
                 | Call::RobotRestartImu(_)
                 | Call::RobotServoSession(_)
+                | Call::RobotDriverSession(_)
                 // Bonding a pad to this robot changes what may drive it, which is the most
                 // consequential thing in this namespace — a paired pad can enable the policy.
                 // `pad.status` is a read and stays ungated.
@@ -1325,6 +1332,8 @@ impl Call {
             | Call::RobotModel
             | Call::RobotMode => (Robot, Prompt),
             Call::RobotServoSession(_) => (Robot, Operation),
+            // The lease and subsequent intents must share a socket in lane-based relays.
+            Call::RobotDriverSession(_) => (Robot, Prompt),
             // Intents and one-shot skills. All fast: they store a value the control loop reads on
             // its next tick, and none of them waits for the robot to finish anything.
             Call::RobotMove(_)
@@ -1475,6 +1484,7 @@ impl Call {
             Call::RobotServoDirections(p) => encode(p),
             Call::RobotRestartImu(p) => encode(p),
             Call::RobotServoSession(p) => encode(p),
+            Call::RobotDriverSession(p) => encode(p),
             Call::Status
             | Call::Subscribe
             | Call::RobotSafeToRestart
@@ -1541,6 +1551,7 @@ impl Call {
             method::ROBOT_MODEL_API => Call::RobotModelApi,
             method::ROBOT_SESSION_ACTIVE => Call::RobotRemoteSessionActive,
             method::ROBOT_SERVO_SESSION => Call::RobotServoSession(decode(params)?),
+            method::ROBOT_DRIVER_SESSION => Call::RobotDriverSession(decode(params)?),
             method::ROBOT_MOVE => Call::RobotMove(decode(params)?),
             method::ROBOT_HEAD => Call::RobotHead(decode(params)?),
             method::ROBOT_LOOK => Call::RobotLook(decode(params)?),
@@ -1694,6 +1705,7 @@ pub mod test_support {
                     length: 2,
                 },
             }),
+            Call::RobotDriverSession(DriverSessionParams { on: true }),
             Call::RobotModelApi,
             Call::RobotRemoteSessionActive,
             Call::RobotMove(MoveParams {
@@ -3328,6 +3340,12 @@ pub struct ImuConfigParams {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServoDirectionsParams {
     Status {},
+    MirrorLegs {
+        mirrored: bool,
+        expected_mirrored: bool,
+        expected: Vec<i8>,
+        confirmed: bool,
+    },
     Save {
         servo_id: u8,
         direction: i8,
@@ -3337,6 +3355,8 @@ pub enum ServoDirectionsParams {
     Restart {
         expected: Vec<i8>,
         confirmed: bool,
+        #[serde(default)]
+        expected_leg_ids_mirrored: Option<bool>,
     },
 }
 
@@ -3420,6 +3440,14 @@ pub struct ServoSessionResult {
     pub online: Option<u8>,
     pub data: Option<Vec<u8>>,
     pub reason: Option<String>,
+}
+
+/// Begin or end a connection-bound movement-control lease. The Unix peer identity is the
+/// capability: callers must keep that same socket open for the duration of control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverSessionParams {
+    pub on: bool,
 }
 
 /// Answer to [`Call::RobotHealth`].
@@ -3708,6 +3736,9 @@ impl IntentResult {
 /// `requested` rather than the stream carrying only outcomes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RobotState {
+    /// Runtime physical leg-ID assignment; joint arrays remain in logical model order.
+    #[serde(default)]
+    pub leg_ids_mirrored: bool,
     /// Seconds since the daemon started. Monotonic: it is for correlating samples, not for
     /// telling the time.
     pub t: f64,
@@ -5474,8 +5505,20 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            71,
+            72,
             "a Call variant was added or removed — update every_call() and this count"
+        );
+    }
+
+    #[test]
+    fn driver_session_is_connection_owned_mutating_robot_operation() {
+        let call = Call::RobotDriverSession(DriverSessionParams { on: true });
+        assert_eq!(call.method(), method::ROBOT_DRIVER_SESSION);
+        assert_eq!(call.destination(), Some((Service::Robot, Lane::Prompt)));
+        assert!(call.is_mutating());
+        assert_eq!(
+            Call::parse(call.method(), Some(&call.params())).unwrap(),
+            call
         );
     }
 
@@ -5716,6 +5759,7 @@ mod tests {
                 method::ROBOT_CONFIGURE_IMU,
                 method::ROBOT_RESTART_IMU,
                 method::ROBOT_SERVO_SESSION,
+                method::ROBOT_DRIVER_SESSION,
                 // Powering the machine off is as consequential as rebooting it.
                 method::ROBOT_SHUTDOWN,
                 // Replacing the policy set is at least as consequential as bonding a pad: it
@@ -6096,6 +6140,7 @@ mod tests {
     #[test]
     fn the_theremin_block_is_absent_until_there_is_a_theremin() {
         let mut state = RobotState {
+            leg_ids_mirrored: false,
             t: 1.5,
             t_ns: 0,
             imu: None,
@@ -6157,6 +6202,7 @@ mod tests {
     #[test]
     fn robot_state_uses_the_documented_field_names() {
         let state = RobotState {
+            leg_ids_mirrored: false,
             t: 1.5,
             t_ns: 0,
             imu: None,

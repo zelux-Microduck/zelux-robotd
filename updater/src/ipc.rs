@@ -782,6 +782,7 @@ impl Server {
             | Call::RobotServoDirections(_)
             | Call::RobotRestartImu(_)
             | Call::RobotServoSession(_)
+            | Call::RobotDriverSession(_)
             | Call::RobotModelApi
             | Call::RobotRemoteSessionActive
             | Call::RobotMove(_)
