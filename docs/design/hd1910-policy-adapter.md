@@ -5,7 +5,8 @@ validation plan live in zelux-policies/docs/DECOUPLED-MODEL-INTEGRATION.md and W
 
 ## Contract and ownership
 
-Explicit policy.profile=hd1910-walk-v2, API 42. The old v1 profile is rejected rather than silently
+Explicit policy.profile=hd1910-walk-v2 (introduced in API 42; current API 43 driver
+ownership is defined in [driver-control-session.md](driver-control-session.md)). The old v1 profile is rejected rather than silently
 reinterpreted. The default native profile remains unchanged. Model digest, walk-only slots,
 50Hz, Feetech, action_scale=1, head_lowpass=.5 and legs_lowpass=.7 are validated before loading.
 The existing 61-observation/14-action pipeline retains raw previous action and one normalization.
@@ -13,8 +14,10 @@ No source calibration or FT6 decoder is copied over qingmu-a1. robotd remains th
 
 ## Driver behavior
 
-Only v2 selects the HD1910 native RAM contract: 50 steps/s/count, one-sample velocity delay,
-reset after a long gap or failed read. Generic STS phase-based units and P scaling remain separate.
+Only v2 selects the HD1910 native RAM contract: 50 steps/s/count, with current velocity
+and position from the same feedback block. The extra one-sample velocity delay was removed
+on 2026-11-29 after comparing upstream HD1910 source; see [alignment notes](hd1910-runtime-alignment.md).
+Generic STS phase-based units and P scaling remain separate.
 Before torque-on, all joints must report torque OFF and mode 4. Snapshot P/D/I50..52 and
 limit48..49 for all joints before writing RAM P50=5, D51=0, limit48=1000; verify every write.
 Preload measured positions before enabling torque and verify torque readback. On normal relax,
@@ -30,8 +33,9 @@ readback, not continuous monitoring or proof that torque is currently on.
 Trial startup clears policy intent. Init does not enable policy; actual home requires three fresh
 samples within five degrees after the ramp. Timeout at eight seconds or lost feedback leaves
 homed=false. Enable requires confirmed home and upright state. Failed/invalid observations,
-stale IMU, inference/write failure or excessive targets disable policy and require explicit retry.
-Target envelopes are .25rad/tick and .8rad from home, including final head/audio modifications.
+stale IMU, inference/write failure or non-finite targets disable policy and require explicit retry.
+The extra .25rad/tick and .8rad-from-home envelopes have been removed; they are not part
+of the compared runtime contract. Underlying joint-range checks remain.
 Disabling policy holds measured pose where feedback permits; relax is a separate torque-off action.
 
 Fresh motor voltage is distinguished from cached values. Trial low-voltage shutdown requires
@@ -43,7 +47,7 @@ health, parameter setup, home and authorization to move are separate concepts.
 
 ## Verification and limits
 
-Unit/integration tests cover snapshot restore/partial failures, feedback delay, observation/action
+Unit/integration tests cover snapshot restore/partial failures, current feedback decoding, observation/action
 bounds, and actual loop startup/init not enabling policy. policy-preflight loads the real model
 without serial/IPC; synthetic inference is not upstream closed-loop equivalence or motion approval.
 Actual hardware units/mode/parameters, electrical behavior, controller stability and recovery must

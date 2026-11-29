@@ -450,6 +450,8 @@ fn main() -> std::process::ExitCode {
     let mut imu_head = PadImuHead::Off;
     // Whether a pad was there last tick, so appearing and disappearing are each logged once.
     let mut driving = false;
+    // Keep an orderly-release mirror; the socket EOF is the final safety net.
+    let mut control_lease = false;
     let mut select = SelectButton::default();
     let mut dpad_up_held_since: Option<Instant> = None;
     let mut mode_switch_sent = false;
@@ -545,8 +547,15 @@ fn main() -> std::process::ExitCode {
             // "The pad went away" is the single most useful line in the journal when the robot
             // stops responding mid-drive, and one line per tick would bury it.
             if driving {
-                tracing::warn!("pad gone — sending nothing; robotd's deadman holds the robot");
+                tracing::warn!("pad gone — releasing robot control lease");
                 driving = false;
+            }
+            if control_lease {
+                if let Err(e) = end_driver_session(&mut stream, &mut next_id) {
+                    tracing::error!(error = %e, "cannot release robot control lease");
+                    return std::process::ExitCode::FAILURE;
+                }
+                control_lease = false;
             }
             imu_head = PadImuHead::Off;
             if let Some(tap) = tap.as_ref() {
@@ -638,6 +647,25 @@ fn main() -> std::process::ExitCode {
                     return std::process::ExitCode::FAILURE;
                 }
             }
+        }
+
+        if toggle_enable {
+            if !control_lease {
+                // Releasing/relaxing retires a socket generation permanently. A fresh
+                // explicit Start gets a new peer, never revives delayed requests on it.
+                stream = match UnixStream::connect(&args.socket) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::error!(%error, "cannot renew robot control connection");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                };
+            }
+            if let Err(e) = begin_driver_session(&mut stream, &mut next_id) {
+                tracing::error!(error = %e, "cannot acquire robot control lease");
+                return std::process::ExitCode::FAILURE;
+            }
+            control_lease = true;
         }
 
         if toggle_enable && !up {
@@ -747,6 +775,9 @@ fn main() -> std::process::ExitCode {
                 tracing::error!(error = %e, "relax request failed");
                 return std::process::ExitCode::FAILURE;
             }
+            // Robotd treats relax as a safety override and revokes this owner atomically.
+            // Do not send a second release RPC: it would correctly be rejected as stale.
+            control_lease = false;
         }
 
         if reboot_motors {
@@ -1078,6 +1109,56 @@ fn request(
     }
 }
 
+fn begin_driver_session(stream: &mut UnixStream, next_id: &mut u64) -> std::io::Result<()> {
+    let response = request(
+        stream,
+        next_id,
+        &proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true }),
+    )?
+    .ok_or_else(|| std::io::Error::other("robotd did not answer driver-session request"))?;
+    if let Some(error) = response.error {
+        return Err(std::io::Error::other(format!(
+            "robotd refused driver session: {}",
+            error.message
+        )));
+    }
+    let result: proto::IntentResult = response
+        .result_as()
+        .map_err(|error| std::io::Error::other(format!("invalid driver-session reply: {error}")))?;
+    if !result.accepted {
+        return Err(std::io::Error::other(
+            result
+                .reason
+                .unwrap_or_else(|| "robotd refused driver session".to_owned()),
+        ));
+    }
+    Ok(())
+}
+
+fn end_driver_session(stream: &mut UnixStream, next_id: &mut u64) -> std::io::Result<()> {
+    let response = request(
+        stream,
+        next_id,
+        &proto::Call::RobotDriverSession(proto::DriverSessionParams { on: false }),
+    )?
+    .ok_or_else(|| std::io::Error::other("robotd did not answer driver-session release"))?;
+    if let Some(error) = response.error {
+        return Err(std::io::Error::other(format!(
+            "robotd refused driver-session release: {}",
+            error.message
+        )));
+    }
+    let result: proto::IntentResult = response
+        .result_as()
+        .map_err(|error| std::io::Error::other(format!("invalid driver-session reply: {error}")))?;
+    if !result.accepted {
+        return Err(std::io::Error::other(result.reason.unwrap_or_else(|| {
+            "robotd refused driver-session release".to_owned()
+        })));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,6 +1184,46 @@ mod tests {
             buffer.extend_from_slice(&chunk[..n]);
         }
         String::from_utf8(buffer).expect("utf-8")
+    }
+
+    fn fake_robotd(
+        stream: UnixStream,
+        requests: usize,
+    ) -> std::thread::JoinHandle<Vec<proto::Request>> {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone fake socket"));
+            let mut stream = stream;
+            let mut seen = Vec::new();
+            for _ in 0..requests {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read request");
+                let request: proto::Request = serde_json::from_str(&line).expect("decode request");
+                let response =
+                    proto::Response::ok(request.id.clone(), &proto::IntentResult::accepted());
+                serde_json::to_writer(&mut stream, &response).expect("write response");
+                stream.write_all(b"\n").expect("terminate response");
+                stream.flush().expect("flush response");
+                seen.push(request);
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn driver_session_acquisition_and_release_are_explicit_connection_calls() {
+        let (mut client, server) = UnixStream::pair().expect("socket pair");
+        let fake = fake_robotd(server, 2);
+        let mut next_id = 1;
+
+        begin_driver_session(&mut client, &mut next_id).expect("acquire lease");
+        end_driver_session(&mut client, &mut next_id).expect("release lease");
+
+        let requests = fake.join().expect("fake robotd");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, proto::method::ROBOT_DRIVER_SESSION);
+        assert_eq!(requests[0].params, Some(serde_json::json!({"on": true})));
+        assert_eq!(requests[1].method, proto::method::ROBOT_DRIVER_SESSION);
+        assert_eq!(requests[1].params, Some(serde_json::json!({"on": false})));
     }
 
     fn moving() -> Vec<proto::Call> {

@@ -311,6 +311,12 @@ impl Intents {
         }));
     }
 
+    /// Clear the head target when its controller lease ends, so the next owner does not inherit
+    /// a latched pose from a disconnected pad or browser session.
+    pub fn clear_head(&self) {
+        self.set_head([0.0; 4]);
+    }
+
     /// Zero the velocity now. Distinct from the deadman only in that it is deliberate.
     pub fn stop(&self) {
         self.set_twist([0.0; 3]);

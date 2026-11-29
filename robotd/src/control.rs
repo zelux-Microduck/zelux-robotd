@@ -39,8 +39,22 @@ use duck_control::policy::{Net, Policy, PolicyError};
 /// Joint indices the head low-pass covers: neck_pitch, head_pitch, head_yaw, head_roll.
 const HEAD_JOINTS: std::ops::Range<usize> = 5..9;
 
-/// Conservative first-trial commands. Head/body stay within the training contract,
-/// not the much wider legacy runtime sidecar. Twist is intentionally below training limits.
+/// Session stop is an exact zero, not an exponentially decaying old movement.
+/// A nonzero command retains the reference runtime's EMA acceleration behavior.
+pub fn smooth_trial_twist(previous: &mut [f64; 3], target: [f64; 3], alpha: f64, enabled: bool) {
+    if !enabled || target == [0.0; 3] {
+        *previous = [0.0; 3];
+        return;
+    }
+    for (value, target) in previous.iter_mut().zip(target) {
+        if target.is_finite() {
+            *value += alpha * (target - *value);
+        }
+    }
+}
+
+/// Commands bounded by the walk model's training contract, not the wider legacy
+/// runtime sidecar. Head limits follow the model's SHA-bound runtime command sidecar.
 pub fn hd1910_trial_command(mut command: Command) -> Command {
     fn limit(value: f64, bound: f64) -> f64 {
         if value.is_finite() {
@@ -49,10 +63,10 @@ pub fn hd1910_trial_command(mut command: Command) -> Command {
             0.0
         }
     }
-    for (v, bound) in command.twist.iter_mut().zip([0.05, 0.03, 0.15]) {
+    for (v, bound) in command.twist.iter_mut().zip([0.4, 0.3, 1.0]) {
         *v = limit(*v, bound);
     }
-    for (v, bound) in command.head.iter_mut().zip([0.05, 0.05, 0.07, 0.015]) {
+    for (v, bound) in command.head.iter_mut().zip([1.1, 1.1, 1.4, 0.31]) {
         *v = limit(*v, bound);
     }
     command.body.z = limit(command.body.z, 0.005);
@@ -319,6 +333,12 @@ impl Controller {
         self.policy.reset();
         self.last_action = [0.0; ACTION_LEN];
         self.previous = None;
+    }
+
+    /// Anchor trial output filtering to the last issued hold, not an unfiltered first frame.
+    pub fn reset_from_hold(&mut self, hold: [f64; NUM_JOINTS]) {
+        self.reset();
+        self.previous = Some(hold);
     }
 
     pub fn has_sitstand(&self) -> bool {
@@ -678,6 +698,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trial_stop_and_disabled_session_clear_command_filter() {
+        let mut twist = [0.4, -0.3, 1.0];
+        smooth_trial_twist(&mut twist, [0.0; 3], 0.2, true);
+        assert_eq!(twist, [0.0; 3]);
+        smooth_trial_twist(&mut twist, [0.4, 0.0, 0.0], 0.2, true);
+        assert!((twist[0] - 0.08).abs() < 1e-12);
+        smooth_trial_twist(&mut twist, [0.4, 0.0, 0.0], 0.2, false);
+        assert_eq!(twist, [0.0; 3]);
+        smooth_trial_twist(&mut twist, [0.0; 3], 0.2, true);
+        assert_eq!(twist, [0.0; 3]);
+    }
+
+    #[test]
     fn hd1910_trial_stays_inside_training_commands_and_fails_closed_on_nan() {
         let command = hd1910_trial_command(Command {
             twist: [1.0, -1.0, f64::NAN],
@@ -688,10 +721,19 @@ mod tests {
                 pitch: 1.0,
             },
         });
-        assert_eq!(command.twist, [0.05, -0.03, 0.0]);
-        assert_eq!(command.head, [0.05, 0.05, 0.07, 0.015]);
+        assert_eq!(command.twist, [0.4, -0.3, 0.0]);
+        assert_eq!(command.head, [1.1, 1.1, 1.4, 0.31]);
         assert_eq!(command.body.z, 0.005);
         assert_eq!(command.body.roll, -0.05);
+    }
+
+    #[test]
+    fn hd1910_trial_preserves_twist_inside_training_range() {
+        for twist in [[0.35, -0.2, 0.8], [-0.4, 0.3, -1.0], [0.0; 3]] {
+            let mut command = Command::default();
+            command.twist = twist;
+            assert_eq!(hd1910_trial_command(command).twist, twist);
+        }
     }
 
     #[test]
@@ -727,6 +769,21 @@ mod tests {
                 .unwrap()
                 .targets
         );
+        let hold = DEFAULT_POSITION;
+        controller.reset_from_hold(hold);
+        assert_eq!(controller.previous, Some(hold));
+        assert_eq!(controller.last_action, [0.0; ACTION_LEN]);
+        let seeded = controller
+            .step(&sensors, &command, false, 0.02, 1.0)
+            .unwrap()
+            .targets;
+        for i in 0..NUM_JOINTS {
+            if i == duck_control::model::MOUTH_INDEX {
+                continue;
+            }
+            let alpha = if HEAD_JOINTS.contains(&i) { 0.5 } else { 0.7 };
+            assert!((seeded[i] - (alpha * first[i] + (1.0 - alpha) * hold[i])).abs() < 1e-10);
+        }
     }
 
     /// The prototype's **current alpha configuration** — its built-in defaults, which the

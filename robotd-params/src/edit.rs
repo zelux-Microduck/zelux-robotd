@@ -581,6 +581,35 @@ pub fn select_imu_model(path: &Path, model: crate::ImuModel, expected: &str) -> 
 }
 
 /// Save exactly one servo direction under the shared lock, rejecting stale editors.
+pub fn set_leg_id_mapping(
+    path: &Path,
+    mirrored: bool,
+    expected_mirrored: bool,
+    expected_directions: &[i8],
+) -> Result<(), String> {
+    let guard = lock(path)?;
+    let mut document = Model::load(path)?;
+    let params = Params::load(path, false).map_err(|e| e.to_string())?;
+    if params.bus.protocol != crate::BusProtocol::FeetechSts {
+        return Err("leg ID mapping requires feetech-sts".into());
+    }
+    if params.bus.feetech.leg_ids_mirrored != expected_mirrored
+        || params.bus.feetech.directions != expected_directions
+    {
+        return Err("servo configuration changed; refresh before mirroring".into());
+    }
+    let bus = document.doc.entry("bus").or_insert(toml_edit::table());
+    let feetech = bus
+        .as_table_mut()
+        .ok_or("bus is not a table")?
+        .entry("feetech")
+        .or_insert(toml_edit::table());
+    feetech.as_table_mut().ok_or("bus.feetech is not a table")?["leg_ids_mirrored"] =
+        toml_edit::value(mirrored);
+    document.write_through(&guard, &document.doc.to_string())
+}
+
+/// Directions are indexed by the canonical physical-ID order, even when legs are mirrored.
 pub fn set_servo_direction(
     path: &Path,
     index: usize,

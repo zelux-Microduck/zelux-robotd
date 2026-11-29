@@ -1943,6 +1943,8 @@ pub enum BusProtocol {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BusFeetech {
+    /// Swap the two physical leg ID banks; model joint order stays unchanged.
+    pub leg_ids_mirrored: bool,
     /// Feetech `P` (one byte) per unit of the XL330-scale gain the rest of the file is written
     /// in — `[policy] gain`, `[safety] gain_limp`. 0.16 maps the running gain of 200 onto the
     /// HD-1910's factory P of 32.
@@ -2015,6 +2017,7 @@ impl Default for Bus {
 impl Default for BusFeetech {
     fn default() -> Self {
         Self {
+            leg_ids_mirrored: false,
             p_scale: 0.16,
             directions: vec![1; 15],
         }
