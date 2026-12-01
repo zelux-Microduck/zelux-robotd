@@ -10,6 +10,7 @@
 pub mod bus;
 pub mod bus_feetech;
 pub mod bus_select;
+pub mod deployment;
 pub mod fall;
 pub mod hd1910;
 pub mod imu;
