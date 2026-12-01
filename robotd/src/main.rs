@@ -858,7 +858,7 @@ impl RobotState {
                 &SlotErrors::default(),
             )),
             policy_enabled: params.policy.enabled,
-            trial_profile: params.policy.profile == params::PolicyProfile::Hd1910WalkV2,
+            trial_profile: params.policy.profile.is_hd1910(),
             config_path: config_path.to_owned(),
             has_voice: params.audio.enabled && has_any_wav(&params.audio.bank),
             theremin_ready: AtomicBool::new(false),
@@ -1484,7 +1484,7 @@ fn bus_protocol(bus: &params::Bus, profile: params::PolicyProfile) -> Result<Bus
         params::BusProtocol::FeetechSts => BusProtocol::FeetechSts({
             let mut config = FeetechConfig::new(bus.feetech.p_scale, &bus.feetech.directions)?
                 .with_leg_mapping(bus.feetech.leg_ids_mirrored);
-            config.hd1910_native = profile == params::PolicyProfile::Hd1910WalkV2;
+            config.hd1910_native = profile.is_hd1910();
             config
         }),
     })
@@ -1618,6 +1618,12 @@ enum Bringup {
 }
 
 impl Bringup {
+    /// Runtime readiness is independent of gravity: skills intentionally tip the body.
+    /// Upright admission is checked when enabling, not on every running tick.
+    fn trial_runtime_ready(self, homed: bool) -> bool {
+        self == Self::Ready && homed
+    }
+
     /// The interpolated target for this tick, or `None` once the ramp is done.
     ///
     /// Linear, like `DynamixelIo::interpolate_to` which `robotd init` uses — same shape, except this
@@ -1860,6 +1866,17 @@ fn candidate_params(
     Some(candidate)
 }
 
+fn validate_hd1910_skill(path: &std::path::Path, slot: &str) -> Result<(), PolicyError> {
+    let expected = params::policy_profile::skill_sha256(slot).ok_or_else(||
+        PolicyError::Inference(format!("unsupported HD1910 skill: {slot}")))?;
+    duck_control::policy::validate_digest(path, expected)?;
+    let contract = duck_control::deployment::Contract::load(path).map_err(PolicyError::Inference)?;
+    if contract.slot != slot || contract.firmware_p != 5 {
+        return Err(PolicyError::Inference(format!("{slot}: exported slot or firmware gain does not match")));
+    }
+    Ok(())
+}
+
 fn try_controller(
     policy_cfg: &params::ResolvedPolicy,
     limp_fall: bool,
@@ -1871,11 +1888,36 @@ fn try_controller(
     policy_cfg
         .validate_profile()
         .map_err(PolicyError::Inference)?;
-    if policy_cfg.profile == params::PolicyProfile::Hd1910WalkV2 {
+    if policy_cfg.profile.is_hd1910() {
         duck_control::policy::validate_digest(
             &policy_cfg.walk,
             params::policy_profile::HD1910_WALK_SHA256,
         )?;
+    }
+    if policy_cfg.profile == params::PolicyProfile::Hd1910SkillsV1 {
+        for (slot, path) in [("sitstand", policy_cfg.sitstand.as_ref()),
+                             ("ground_pick", policy_cfg.ground_pick.as_ref())] {
+            if let Some(path) = path {
+                validate_hd1910_skill(path, slot)?;
+            }
+        }
+        for skill in &policy_cfg.skills {
+            if let Some(path) = skill.resolved_path() {
+                validate_hd1910_skill(&path, &skill.name)?;
+            }
+        }
+        if let Some(path) = policy_cfg.sitstand.as_ref() {
+            let contract = duck_control::deployment::Contract::load(path).map_err(PolicyError::Inference)?;
+            if policy_cfg.sitstand_ramp_s != contract.sit_ramp_s || policy_cfg.sitstand_rise_s != 1.0 {
+                return Err(PolicyError::Inference("sitstand requires exported ramp and 1-second rise".into()));
+            }
+        }
+        if policy_cfg.ground_pick.is_some()
+            && (policy_cfg.ground_pick_period != 4.0 || policy_cfg.ground_pick_end_phase != 0.7
+                || policy_cfg.ground_pick_action_scale != 1.0 || policy_cfg.ground_pick_gain_ratio != 1.0)
+        {
+            return Err(PolicyError::Inference("ground pick requires exported 4-second cycle, cutoff 0.7 and scale/gain 1".into()));
+        }
     }
     {
         let tuning = Tuning {
@@ -1993,7 +2035,7 @@ async fn control_loop<T: RobotIo>(
     // Owned rather than borrowed from `params`, because neither the mode nor the slots stay
     // what the file said: `robot.setMode` replaces the mode, `robot.loadPolicy` replaces one
     // slot, and the line below drops any override this board cannot actually load.
-    let trial = params.policy.profile == params::PolicyProfile::Hd1910WalkV2;
+    let trial = params.policy.profile.is_hd1910();
     // Explicit enable is always required; configuration only controls model availability.
     if trial {
         intents.set_enabled(false);
@@ -2334,16 +2376,9 @@ async fn control_loop<T: RobotIo>(
             trial_home_samples = 0;
             intents.set_enabled(false);
         }
-        // Never infer on a coasted frame in the hardware trial; one loss ends this episode.
-        if trial && (fresh.is_none() || !safety.imu_ready()) && intents.enabled() {
-            intents.set_enabled(false);
-            trial_fault = Some("feedback unavailable or IMU not ready".into());
-            tracing::error!("trial feedback unavailable; policy disabled, re-enable required");
-        }
-        let sensors = if trial { fresh } else { coast.sample(fresh) };
-        if trial {
-            let _ = coast.sample(fresh);
-        }
+        // All profiles share the bounded coast window. Exhausting it pauses driving;
+        // it does not revoke the user's enable request. Fresh feedback resumes control.
+        let sensors = coast.sample(fresh);
 
         // Drain one-shot robot actions while Studio owns the bus, but do not let queued power,
         // reboot, shutdown, mode or policy requests take effect behind the maintenance UI.
@@ -2379,23 +2414,12 @@ async fn control_loop<T: RobotIo>(
         }
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
-        if trial
-            && matches!(bringup, Bringup::Homing { .. })
-            && (fresh.is_none() || !safety.imu_ready())
-        {
-            bringup = Bringup::Ready;
-            hold = coast.known_positions(hold);
-            trial_homed = false;
-            trial_home_samples = 0;
-            trial_fault =
-                Some("homing interrupted by feedback loss; re-initialize required".into());
-        }
         let mut snapshot = intents.snapshot();
         if trial && snapshot.enabled {
-            if bringup != Bringup::Ready || !trial_homed || safety.fallen() {
+            if !bringup.trial_runtime_ready(trial_homed) {
                 intents.set_enabled(false);
                 snapshot.enabled = false;
-                trial_fault = Some("initialize to home and confirm upright before enabling".into());
+                trial_fault = Some("initialize to home before enabling".into());
             } else {
                 trial_fault = None;
             }
@@ -2426,6 +2450,9 @@ async fn control_loop<T: RobotIo>(
                 trial_fault = Some("initialization requires fresh feedback and a ready IMU".into());
             }
             Some(intents::PowerRequest::Init) => {
+                if let Some(controller) = controller.as_mut() {
+                    controller.reset_for_home();
+                }
                 if trial {
                     intents.set_enabled(false);
                     snapshot.enabled = false;
@@ -2439,7 +2466,7 @@ async fn control_loop<T: RobotIo>(
                     // anything else can be tested.
                     (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
                         Ok(()) => {
-                            if seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand())
+                            if !trial && seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand())
                             {
                                 seated_boot = false;
                                 tracing::warn!(
@@ -3008,7 +3035,7 @@ async fn control_loop<T: RobotIo>(
             },
         };
 
-        let command = if policy_cfg.profile == params::PolicyProfile::Hd1910WalkV2 {
+        let command = if policy_cfg.profile.is_hd1910() {
             control::hd1910_trial_command(command)
         } else {
             command
@@ -3041,7 +3068,7 @@ async fn control_loop<T: RobotIo>(
         {
             match safety.set_torque(true) {
                 Ok(()) => {
-                    if seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand()) {
+                    if !trial && seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand()) {
                         // Seated boot: hold the seat and rise via the sitstand network —
                         // the linear ramp would drag folded legs sideways through the floor.
                         seated_boot = false;
@@ -3257,8 +3284,8 @@ async fn control_loop<T: RobotIo>(
             warned_imu_warming = true;
         }
 
-        // Drive only with a sample to drive from: a tick whose read failed has no
-        // observation to build, and inventing one would feed the policy a stale robot.
+        // Drive with fresh feedback or within the bounded three-tick coast window.
+        // Beyond that, hold the last measured pose until feedback and IMU recover.
         //
         // And only once the ramp is done, or the policy's first step would come from wherever the
         // robot was slumped. A fall does not stop the driving, as the prototype does not
@@ -3273,11 +3300,10 @@ async fn control_loop<T: RobotIo>(
             && imu_warm
             && !powered_off;
 
-        if trial && !was_driving {
-            trial_previous_target = hold;
-        }
         if driving && !was_driving {
-            if trial {
+            let reset = reset_on_resume(stopped_driving_at, tick_start);
+            if trial && reset {
+                trial_previous_target = hold;
                 trial_activation = Some((tick_start, trial_previous_target));
             }
             // Starting fresh: a stale previous action in the observation, or a filter
@@ -3287,7 +3313,7 @@ async fn control_loop<T: RobotIo>(
             // fires again within a few ticks, and resetting then re-introduces exactly the
             // discontinuity the reset is for: a zeroed action the policy observes, and a
             // low-pass filter with no anchor.
-            if (trial || reset_on_resume(stopped_driving_at, tick_start))
+            if reset
                 && let Some(controller) = controller.as_mut()
             {
                 if trial {
@@ -3297,16 +3323,20 @@ async fn control_loop<T: RobotIo>(
                 }
             }
         }
-        if trial && !driving {
+        if trial && !driving && !snapshot.enabled {
             trial_activation = None;
         }
         if was_driving && !driving {
             stopped_driving_at = Some(tick_start);
-            if !snapshot.enabled && !trial {
+            if !snapshot.enabled {
                 // Even a brief explicit disable ends the recurrent episode. The resume
                 // grace period below is for dropped sensor reads, not a user's stop.
                 if let Some(controller) = controller.as_mut() {
-                    controller.reset();
+                    if trial {
+                        controller.reset_for_home();
+                    } else {
+                        controller.reset();
+                    }
                 }
                 // A deliberate stop returns to the home pose — the prototype's Start-off
                 // ("policy DISABLED - returning to default pose"). Commanded directly, no
@@ -3784,13 +3814,9 @@ async fn control_loop<T: RobotIo>(
                         }
                         limits.extend(applied.limits);
                     }
-                    Err(e) => {
-                        if trial {
-                            intents.set_enabled(false);
-                            trial_fault = Some(format!("bus write failed: {e}"));
-                        }
-                        tracing::warn!(error = %e, "bus write failed");
-                    }
+                    // A failed transaction leaves the last goal in place. Retry next tick,
+                    // rather than turning a transport hiccup into a latched policy fault.
+                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
                 }
             }
         }
@@ -3798,7 +3824,9 @@ async fn control_loop<T: RobotIo>(
         if trial {
             let stamp = state.battery_sample_us.load(Ordering::Relaxed);
             state.execution.store(Some(Arc::new(proto::ExecutionHealth {
-                profile: "hd1910-walk-v2".into(),
+                profile: if policy_cfg.profile == params::PolicyProfile::Hd1910SkillsV1 {
+                    "hd1910-skills-v1".into()
+                } else { "hd1910-walk-v2".into() },
                 policy_enabled: intents.enabled(),
                 state: if trial_fault.is_some() {
                     "fault"
@@ -6541,6 +6569,22 @@ mod mapping {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[test]
+    fn trial_runtime_readiness_does_not_recheck_fallen() {
+        let state = RobotState::new(
+            &Params::default(), Path::new("/test/robotd.toml"), false, false,
+        );
+        for fallen in [false, true] {
+            state.fallen.store(fallen, Ordering::Relaxed);
+            assert!(Bringup::Ready.trial_runtime_ready(true));
+            assert!(!Bringup::Ready.trial_runtime_ready(false));
+            assert!(!Bringup::Limp.trial_runtime_ready(true));
+            assert!(!Bringup::Homing {
+                from: [0.0; NUM_JOINTS], since: Instant::now(),
+            }.trial_runtime_ready(true));
+        }
+    }
 
     fn fake_params() -> Params {
         let mut params = Params::default();
@@ -10225,9 +10269,93 @@ mod tests {
 
     #[tokio::test]
     async fn trial_restart_and_init_never_enable_the_policy() {
+        check_hd1910_init(params::PolicyProfile::Hd1910WalkV2).await;
+    }
+
+    #[tokio::test]
+    async fn trial_read_outages_do_not_abort_home_or_revoke_enable() {
+        struct DroppedReads {
+            inner: FakeIo,
+            remaining: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl RobotIo for DroppedReads {
+            fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+                let remaining = self.remaining.load(Ordering::Relaxed);
+                if remaining > 0 {
+                    self.remaining.fetch_sub(1, Ordering::Relaxed);
+                    return Err(duck_control::io::IoError::Bus("injected read loss".into()));
+                }
+                self.inner.read()
+            }
+            fn write(&mut self, t: &duck_control::JointTargets) -> duck_control::io::Result<()> {
+                self.inner.write(t)
+            }
+            fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
+                self.inner.set_gain(kp)
+            }
+            fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+                self.inner.set_torque(on)
+            }
+            fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+                self.inner.reboot(id)
+            }
+            fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+                self.inner.slow_sensors()
+            }
+        }
         let mut params = fake_params();
         params.policy.enabled = false;
-        params.policy.profile = params::PolicyProfile::Hd1910WalkV2;
+        params.policy.profile = params::PolicyProfile::Hd1910SkillsV1;
+        let state = Arc::new(RobotState::new(&params, Path::new("/test/robotd.toml"), false, false));
+        let intents = Arc::new(Intents::new());
+        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let io = DroppedReads { inner: FakeIo::at(DEFAULT_POSITION), remaining: remaining.clone() };
+        let loop_state = state.clone();
+        let loop_intents = intents.clone();
+        let task = tokio::spawn(async move {
+            control_loop(io, loop_state, loop_intents, params,
+                PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(5),
+                noop_poweroff()).await;
+        });
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            while state.ticks.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            intents.request_init();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Longer than the coast allowance, but well inside the home timeout.
+            remaining.store(10, Ordering::Relaxed);
+            while !state.homed.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(state.health().execution.unwrap().fault.is_none());
+            assert!(!intents.enabled(), "feedback recovery must not enable policy");
+            intents.set_enabled(true);
+            remaining.store(10, Ordering::Relaxed);
+            while remaining.load(Ordering::Relaxed) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(intents.enabled(), "read outages must pause, not revoke intent");
+            assert!(state.health().execution.unwrap().fault.is_none());
+            intents.set_enabled(false);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!intents.enabled(), "recovery must respect explicit stop");
+        }).await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skills_restart_and_init_never_enable_the_policy() {
+        check_hd1910_init(params::PolicyProfile::Hd1910SkillsV1).await;
+    }
+
+    async fn check_hd1910_init(profile: params::PolicyProfile) {
+        let mut params = fake_params();
+        params.policy.enabled = false;
+        params.policy.profile = profile;
         let state = Arc::new(RobotState::new(
             &params,
             Path::new("/test/robotd.toml"),
@@ -10262,7 +10390,9 @@ mod tests {
             }
             assert!(!intents.enabled());
             let execution = state.health().execution.unwrap();
-            assert_eq!(execution.profile, "hd1910-walk-v2");
+            assert_eq!(execution.profile, if profile == params::PolicyProfile::Hd1910SkillsV1 {
+                "hd1910-skills-v1"
+            } else { "hd1910-walk-v2" });
             assert_eq!(execution.state, "holding");
             assert!(!execution.policy_enabled);
             // A maintenance lease may move joints; ending it must not reuse an old home.

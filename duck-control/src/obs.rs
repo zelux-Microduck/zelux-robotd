@@ -152,6 +152,12 @@ impl From<[f32; OBS_LEN]> for Observation {
 }
 
 impl Observation {
+    /// Some skill exports reserve the body block as zero padding.
+    pub fn with_body_padding(mut self) -> Self {
+        self.data[55..61].fill(0.0);
+        self
+    }
+
     pub fn as_slice(&self) -> &[f32] {
         &self.data
     }

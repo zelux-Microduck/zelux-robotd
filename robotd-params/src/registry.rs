@@ -159,8 +159,8 @@ pub const REGISTRY: &[Entry] = &[
     ),
     entry(
         "policy.profile",
-        Kind::Choice(&["native", "hd1910-walk-v2"]),
-        "Model execution contract; hd1910-walk-v2 requires its matched trial bundle",
+        Kind::Choice(&["native", "hd1910-walk-v2", "hd1910-skills-v1"]),
+        "Model execution contract; HD1910 profiles require their matched model bundle",
     ),
     entry(
         "policy.skill",

@@ -324,6 +324,17 @@ impl Policy {
         self.sitstand.is_some()
     }
 
+    pub fn contract(&self, net: Net) -> Option<&crate::deployment::Contract> {
+        let network = match net {
+            Net::Walk => Some(&self.walk),
+            Net::Stand => self.stand.as_ref(),
+            Net::SitStand => self.sitstand.as_ref(),
+            Net::GroundPick => self.ground_pick.as_ref(),
+            Net::Skill(index) => self.skills.get(index),
+        };
+        network.and_then(|network| network.contract.as_ref())
+    }
+
     pub fn has_ground_pick(&self) -> bool {
         self.ground_pick.is_some()
     }
@@ -474,6 +485,7 @@ pub fn validate_digest(path: &Path, expected: &str) -> Result<(), PolicyError> {
 /// The mjlab/rsl_rl LSTM export passes state explicitly. Buffers belong to one
 /// session, are allocated at load, and are never shared between policy slots.
 struct Network {
+    contract: Option<crate::deployment::Contract>,
     session: Session,
     state: Option<LstmState>,
     action_name: String,
@@ -600,6 +612,11 @@ fn check_matrix(path: &Path, outlet: &ort::value::Outlet, width: usize) -> Resul
 }
 
 fn open(path: &Path) -> Result<Network, PolicyError> {
+    let contract = if path.with_file_name("deployment-contract.json").exists() {
+        Some(crate::deployment::Contract::load(path).map_err(PolicyError::Inference)?)
+    } else {
+        None
+    };
     let bytes = std::fs::read(path).map_err(|source| PolicyError::Read {
         path: path.to_owned(),
         source,
@@ -697,6 +714,7 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
         None
     };
     Ok(Network {
+        contract,
         session,
         state,
         action_name,

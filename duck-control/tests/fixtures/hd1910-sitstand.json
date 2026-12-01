@@ -1,0 +1,526 @@
+{
+  "action_ema_old_weight": 0.0,
+  "actions": {
+    "joint_pos": {
+      "entity_name": "robot",
+      "clip": null,
+      "transmission_type": "joint",
+      "actuator_names": [
+        ".*"
+      ],
+      "scale": 1.0,
+      "offset": 0.0,
+      "preserve_order": false,
+      "use_default_offset": true
+    }
+  },
+  "commands": {
+    "twist": {
+      "resampling_time_range": [
+        3.5,
+        6.5
+      ],
+      "debug_vis": false,
+      "entity_name": "robot",
+      "heading_command": false,
+      "heading_control_stiffness": 0.5,
+      "rel_standing_envs": 0.0,
+      "rel_heading_envs": 0.0,
+      "rel_world_envs": 0.0,
+      "rel_forward_envs": 0.2,
+      "init_velocity_prob": 0.0,
+      "ranges": {
+        "lin_vel_x": [
+          -1.0,
+          1.0
+        ],
+        "lin_vel_y": [
+          -1.0,
+          1.0
+        ],
+        "ang_vel_z": [
+          -0.5,
+          0.5
+        ],
+        "heading": null
+      },
+      "viz": {
+        "z_offset": 0.2,
+        "scale": 0.5
+      },
+      "class_type": {
+        "callable": "mjlab_microduck.tasks.mdp.SitStandCommand"
+      },
+      "sit_prob": 0.5,
+      "ramp_s": 2.0,
+      "sit_z": 0.06,
+      "stand_z": 0.115
+    },
+    "head_pose": {
+      "resampling_time_range": [
+        2.0,
+        5.0
+      ],
+      "debug_vis": false,
+      "ranges": [
+        [
+          -0.05,
+          0.05
+        ],
+        [
+          -0.05,
+          0.05
+        ],
+        [
+          -0.07,
+          0.07
+        ],
+        [
+          -0.015,
+          0.015
+        ]
+      ],
+      "zero_command_prob": 0.0
+    }
+  },
+  "inference_action_scale": {
+    "value": 1.0,
+    "stage": "after_policy_before_environment_action_mapping",
+    "baked_into_onnx": false,
+    "formula": "q_target = home + training_action_scale * (inference_scale * policy_output)",
+    "robot_applied": false
+  },
+  "input_dim": 61,
+  "model": {
+    "actuators": [
+      {
+        "kp_fw": 5.0,
+        "parameter_file": {
+          "sha256": "ef2d51adfb1cc0831b9b02ca19aa9176fceecdf725148d084378d7d9a64afceb"
+        }
+      }
+    ],
+    "joints": [
+      {
+        "name": "trunk_base_freejoint",
+        "home_rad": 0.0
+      },
+      {
+        "name": "left_hip_yaw",
+        "home_rad": 0.0
+      },
+      {
+        "name": "left_hip_roll",
+        "home_rad": -0.0873
+      },
+      {
+        "name": "left_hip_pitch",
+        "home_rad": -0.4579
+      },
+      {
+        "name": "left_knee",
+        "home_rad": -0.0049
+      },
+      {
+        "name": "left_ankle",
+        "home_rad": 0.453
+      },
+      {
+        "name": "neck_pitch",
+        "home_rad": 0.3491
+      },
+      {
+        "name": "head_pitch",
+        "home_rad": 0.3491
+      },
+      {
+        "name": "head_yaw",
+        "home_rad": 0.0
+      },
+      {
+        "name": "head_roll",
+        "home_rad": 0.0
+      },
+      {
+        "name": "right_hip_yaw",
+        "home_rad": 0.0
+      },
+      {
+        "name": "right_hip_roll",
+        "home_rad": 0.0873
+      },
+      {
+        "name": "right_hip_pitch",
+        "home_rad": 0.4579
+      },
+      {
+        "name": "right_knee",
+        "home_rad": 0.0049
+      },
+      {
+        "name": "right_ankle",
+        "home_rad": -0.453
+      }
+    ]
+  },
+  "obs_normalizer": "baked_in_onnx",
+  "observations": {
+    "terms": {
+      "base_ang_vel": {
+        "func": {
+          "callable": "mjlab_microduck.tasks.mdp.base_ang_vel_imu_misaligned"
+        },
+        "params": {
+          "max_angle_deg": 6.0
+        },
+        "noise": {
+          "operation": "add",
+          "_tensor_cache": {},
+          "n_min": -0.03,
+          "n_max": 0.03
+        },
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 1,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 64,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "projected_gravity": {
+        "func": {
+          "callable": "mjlab_microduck.tasks.mdp.projected_gravity_imu_misaligned"
+        },
+        "params": {
+          "max_angle_deg": 6.0
+        },
+        "noise": {
+          "operation": "add",
+          "_tensor_cache": {},
+          "n_min": -0.01,
+          "n_max": 0.01
+        },
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 1,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 64,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "joint_pos": {
+        "func": {
+          "callable": "mjlab.envs.mdp.observations.joint_pos_rel"
+        },
+        "params": {
+          "asset_cfg": {
+            "name": "robot",
+            "joint_names": [
+              "^(?!passive_).*"
+            ],
+            "joint_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "body_names": null,
+            "body_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "geom_names": null,
+            "geom_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "site_names": null,
+            "site_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "actuator_names": null,
+            "actuator_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "tendon_names": null,
+            "tendon_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "camera_names": null,
+            "camera_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "light_names": null,
+            "light_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "material_names": null,
+            "material_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "pair_names": null,
+            "pair_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "preserve_order": false
+          },
+          "biased": true
+        },
+        "noise": {
+          "operation": "add",
+          "_tensor_cache": {},
+          "n_min": -0.001,
+          "n_max": 0.001
+        },
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 0,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 0,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "joint_vel": {
+        "func": {
+          "callable": "mjlab.envs.mdp.observations.joint_vel_rel"
+        },
+        "params": {
+          "asset_cfg": {
+            "name": "robot",
+            "joint_names": [
+              "^(?!passive_).*"
+            ],
+            "joint_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "body_names": null,
+            "body_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "geom_names": null,
+            "geom_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "site_names": null,
+            "site_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "actuator_names": null,
+            "actuator_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "tendon_names": null,
+            "tendon_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "camera_names": null,
+            "camera_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "light_names": null,
+            "light_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "material_names": null,
+            "material_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "pair_names": null,
+            "pair_ids": {
+              "slice": [
+                null,
+                null,
+                null
+              ]
+            },
+            "preserve_order": false
+          }
+        },
+        "noise": {
+          "operation": "add",
+          "_tensor_cache": {},
+          "n_min": -0.25,
+          "n_max": 0.25
+        },
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 1,
+        "delay_max_lag": 1,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 0,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "actions": {
+        "func": {
+          "callable": "mjlab.envs.mdp.observations.last_action"
+        },
+        "params": {},
+        "noise": null,
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 0,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 0,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "command": {
+        "func": {
+          "callable": "mjlab.envs.mdp.observations.generated_commands"
+        },
+        "params": {
+          "command_name": "twist"
+        },
+        "noise": null,
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 0,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 0,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "head_command": {
+        "func": {
+          "callable": "mjlab.envs.mdp.observations.generated_commands"
+        },
+        "params": {
+          "command_name": "head_pose"
+        },
+        "noise": null,
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 0,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 0,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      },
+      "body_command": {
+        "func": {
+          "callable": "mjlab_microduck.tasks.mdp.zero_command_padding"
+        },
+        "params": {
+          "dim": 6
+        },
+        "noise": null,
+        "clip": null,
+        "scale": null,
+        "delay_min_lag": 0,
+        "delay_max_lag": 0,
+        "delay_per_env": true,
+        "delay_hold_prob": 0.0,
+        "delay_update_period": 0,
+        "delay_per_env_phase": true,
+        "history_length": 0,
+        "flatten_history_dim": true
+      }
+    },
+    "concatenate_terms": true,
+    "concatenate_dim": -1,
+    "enable_corruption": true,
+    "history_length": null,
+    "flatten_history_dim": true,
+    "nan_policy": "disabled",
+    "nan_check_per_term": true
+  },
+  "onnx_metadata": {
+    "joint_names": "left_hip_yaw,left_hip_roll,left_hip_pitch,left_knee,left_ankle,neck_pitch,head_pitch,head_yaw,head_roll,right_hip_yaw,right_hip_roll,right_hip_pitch,right_knee,right_ankle"
+  },
+  "output_dim": 14,
+  "schema": "microduck-deployment-contract/v1",
+  "task": "Mjlab-SitStand-Flat-MicroDuck",
+  "task_adapter": "hd1910-v1"
+}

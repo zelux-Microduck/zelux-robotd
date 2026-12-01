@@ -367,7 +367,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v39: servo maintenance provides model directions and compare-and-set center offsets.
 /// v40: robot.servoDirections provides persistent, revision-checked software direction management.
 /// v43: connection-owned robot.driverSession arbitrates web and physical controllers.
-pub const API_VERSION: u32 = 43;
+// v44: exported HD1910 per-network contracts and explicit skills profile.
+pub const API_VERSION: u32 = 44;
 
 /// The observation width every policy this robot family runs is built against.
 ///

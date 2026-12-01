@@ -251,6 +251,8 @@ pub struct Controller {
     /// Previous filtered targets, kept only for the low-pass. `None` until the first tick,
     /// so the filter starts from reality rather than dragging up from zero.
     previous: Option<[f64; NUM_JOINTS]>,
+    /// Exported action EMA is separate from the runtime head/leg target filter.
+    contract_previous: Option<[f64; NUM_JOINTS]>,
     /// Ground-pick phase, 0..`skills.ground_pick_end_phase`. `None` when inactive.
     ground_pick: Option<f64>,
     /// **A running skill switches the fall reflex off**, because `busy()` is what gates the
@@ -276,6 +278,7 @@ impl Controller {
             skills,
             last_action: [0.0; ACTION_LEN],
             previous: None,
+            contract_previous: None,
             ground_pick: None,
             active: None,
             sit: Sit::Up,
@@ -318,6 +321,7 @@ impl Controller {
         self.policy.carry_over(&from.policy);
         self.last_action = from.last_action;
         self.previous = from.previous;
+        self.contract_previous = from.contract_previous;
         self.ground_pick = from.ground_pick;
         self.active = from.active;
         self.sit = from.sit;
@@ -333,12 +337,23 @@ impl Controller {
         self.policy.reset();
         self.last_action = [0.0; ACTION_LEN];
         self.previous = None;
+        self.contract_previous = None;
     }
 
     /// Anchor trial output filtering to the last issued hold, not an unfiltered first frame.
     pub fn reset_from_hold(&mut self, hold: [f64; NUM_JOINTS]) {
         self.reset();
         self.previous = Some(hold);
+        self.contract_previous = Some(hold);
+    }
+
+    /// Explicit HOME ends a skill; an ordinary feedback reset preserves the seat.
+    pub fn reset_for_home(&mut self) {
+        self.sit = Sit::Up;
+        self.ground_pick = None;
+        self.active = None;
+        self.last_net = None;
+        self.reset();
     }
 
     pub fn has_sitstand(&self) -> bool {
@@ -580,18 +595,47 @@ impl Controller {
             }
         };
 
-        self.last_net = Some(net);
-
-        let observation = Observation::build(
+        let contract = self.policy.contract(net);
+        let home = contract.map_or(DEFAULT_POSITION, |c| c.home);
+        let contract_scale = contract.map_or(1.0, |c| c.scale);
+        let training_action_scale = contract.map_or(1.0, |c| c.training_action_scale);
+        let uses_global_scale = contract.is_some_and(|c| c.uses_global_action_scale());
+        let ema_old_weight = contract.map_or(0.0, |c| c.ema_old_weight);
+        let target_filter_passthrough = contract.is_some_and(|c| c.target_filter_passthrough);
+        let unfiltered_joint_walk =
+            net == Net::Walk && contract.is_some_and(|c| c.is_unfiltered_joint_walk());
+        let uniform = if net == Net::Walk {
+            contract
+                .and_then(|c| c.runtime_execution_profile.as_ref())
+                .map(|p| (p.action_scale, p.head_lowpass, p.legs_lowpass))
+        } else {
+            None
+        };
+        // Each roller network owns its exported runtime scale/filter. Crouch's
+        // deployment EMA differs from its unfiltered training data; switching back
+        // to swizzle or spin must immediately recover those models' coefficients.
+        let execution = uniform.or_else(|| contract.and_then(|c| c.roller_execution));
+        if self.last_net != Some(net) && contract.is_some_and(|c| c.roller_execution.is_some()) {
+            self.previous = None;
+            self.contract_previous = None;
+        }
+        let body_padding = contract.is_some_and(|c| c.body_padding);
+        let effective =
+            contract.map_or(effective, |c| c.clamp_command(effective, net == Net::Walk));
+        let mut observation = Observation::build(
             &sensors.imu,
             &sensors.positions,
             &sensors.velocities,
-            &DEFAULT_POSITION,
+            &home,
             &self.last_action,
             &effective,
         );
 
+        if body_padding {
+            observation = observation.with_body_padding();
+        }
         let action = self.policy.infer(&observation, net)?;
+        self.last_net = Some(net);
         self.last_action = action;
 
         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
@@ -638,26 +682,67 @@ impl Controller {
                 },
             ),
             _ if standing_tuned => (
-                self.tuning.standing_action_scale,
+                if uses_global_scale {
+                    self.tuning.action_scale
+                } else {
+                    self.tuning.standing_action_scale
+                },
                 (self.tuning.gain as f64 * self.tuning.standing_gain_ratio).round() as u16,
             ),
             _ => (self.tuning.action_scale, self.tuning.gain),
         };
-        let scale = scale * scale_mult;
+        // The student's declared training mapping remains its no-override baseline.
+        // A separately declared uniform profile is the user's explicit runtime choice:
+        // walking, holding and recovery use the same arithmetic, without a phase gate.
+        let base_scale = execution.map_or_else(
+            || {
+                if unfiltered_joint_walk {
+                    training_action_scale
+                } else {
+                    scale
+                }
+            },
+            |(scale, _, _)| scale,
+        );
+        let (head_filter, legs_filter) = execution.map_or_else(
+            || {
+                if target_filter_passthrough {
+                    (1.0, 1.0)
+                } else {
+                    (
+                        self.tuning.head_lowpass.unwrap_or(1.0),
+                        self.tuning.legs_lowpass.unwrap_or(1.0),
+                    )
+                }
+            },
+            |(_, head, legs)| (head, legs),
+        );
+        let runtime_scale = base_scale * scale_mult;
+        let scale = contract_scale * runtime_scale;
 
         let offsets = Observation::scatter_action(&action);
         let mut targets = [0.0; NUM_JOINTS];
         for joint in 0..NUM_JOINTS {
-            targets[joint] = DEFAULT_POSITION[joint] + scale * offsets[joint];
+            targets[joint] = home[joint] + scale * offsets[joint];
         }
 
+        if ema_old_weight > 0.0 {
+            let previous = self.contract_previous.unwrap_or(home);
+            for joint in 0..NUM_JOINTS {
+                targets[joint] =
+                    ema_old_weight * previous[joint] + (1.0 - ema_old_weight) * targets[joint];
+            }
+        }
+        self.contract_previous = Some(targets);
         if let Some(previous) = self.previous {
-            if let Some(alpha) = self.tuning.head_lowpass {
+            if head_filter < 1.0 {
+                let alpha = head_filter;
                 for joint in HEAD_JOINTS {
                     targets[joint] = alpha * targets[joint] + (1.0 - alpha) * previous[joint];
                 }
             }
-            if let Some(alpha) = self.tuning.legs_lowpass {
+            if legs_filter < 1.0 {
+                let alpha = legs_filter;
                 for (joint, target) in targets.iter_mut().enumerate() {
                     if HEAD_JOINTS.contains(&joint) || joint == duck_control::model::MOUTH_INDEX {
                         continue;
