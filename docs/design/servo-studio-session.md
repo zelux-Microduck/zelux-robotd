@@ -1,5 +1,63 @@
 # Studio servo sessions and robotd bus ownership
 
+## 2026-12-02：舵机总线协议选择（API v45）
+
+### 离线首次配置（2026-12-02）
+
+robotd 停止时，Studio 仍可读取、选择并保存总线协议，无需用户编辑文件。
+Agent 仅在连接 robotd socket 阶段明确收到不存在或连接拒绝时，才访问固定的
+`/run/zelux/robot-config.sock`。已连接后发生错误、超时、权限错误或请求结果
+不明时不切换通路、不重放写入；自定义 robotd 配置/socket 不使用固定路径离线入口。
+
+独立 root 服务 `zelux-robot-configd` 仅接受 status/save，不接受文件路径、
+串口、命令或启动/重启请求。socket 为 root:zelux 0660；Agent 本身仍不能写 /etc。
+辅助服务确认 systemd 的 robotd 为 inactive/failed，再执行固定安装路径的
+`robotctl servo-config`。CLI 持有与 robotd 相同的 socket.lock，运行或启动中的
+robotd 会使离线操作拒绝；保存复用参数库的配置锁、旧协议比较、完整候选配置
+校验和原子替换，仅修改 bus.protocol，保留其他配置与注释。无总线访问。
+
+离线状态明确返回 runtime=null、daemon_running=false、pending_start=true、
+pending_restart=false。Studio 显示“未运行，下次启动生效”，保存后不要求先卸力，
+不显示重启确认、不自动启动 robotd。此状态不代表硬件已就绪。
+运行中保留以下 API46 安全重启流程。
+
+部署必须同时包含新 robotctl、Device Agent、Studio，以及 device-image 的辅助脚本、
+systemd 单元和安装启用步骤；只更新网页或 Agent 不能提供离线配置能力。
+
+Studio 舵机页顶部“舵机协议”通过 Agent 的 `servo.protocol` 调用 robotd 的
+`robot.servoProtocol`。支持 `feetech-sts` 与 `dynamixel2`，作用于整条总线，
+不是逐舵机设置。对话框区分运行中协议、已保存协议及待重启状态。
+
+- `action=status` 返回 `zelux.servo-protocol/v1`，不访问舵机寄存器。
+- `action=save` 要求 `protocol`、上次读取的 `expected` 协议及 `confirmed=true`。
+  驾驶、策略执行或维护总线会话活动时拒绝保存。robotd 持配置锁比较旧值，
+  完整校验候选配置后原子保存；不兼容的策略或 IMU 配置不会落盘。
+- 仅修改 `[bus].protocol`，保留串口、波特率、方向、中位及标定配置。
+  不探测串口、不写 EEPROM、不热切换、不自动重启。
+- HD1910 策略和 qingmu-a1 IMU 要求飞特协议，不能只切换协议字段。
+  Dynamixel 运行后端可选，但 Studio 寄存器维护适配器目前仅支持飞特 STS。
+
+### 2026-12-02：安全应用协议（API v46）
+
+保存后单独弹出“待重启生效”，确认按钮为“安全重启 robotd”；取消后可重新
+打开“舵机协议”进入此窗口。保存本身仍不重启。
+`action=restart` 要求 `expected`（保存协议）、当前 `instance_id`、
+`confirmed=true`、`supported=true`（确认机械支撑及舵机断电）。
+robotd 校验配置和进程未改变、确有待应用协议、无驾驶控制权、无维护会话、
+未运动、最近控制循环正常且显式卸力已完成。原生配置同样需要显式卸力；
+初始化、启用策略和维护会话会清除卸力凭据。
+检查通过后延迟请求 systemd 仅重启 `robotd.service`，不重启主控。
+网页等待新 `instance_id`，并检查运行协议、保存协议一致且无待重启标记；
+超时或不一致仅提示未确认，不自动重试重启、不初始化、不启用策略。
+这项确认不等于舵机硬件通讯或运动验收。
+
+需同时部署 Studio、Agent 和 API46 robotd。保存后运行中后端保持不变；
+实际更换硬件时断开舵机电源，通过安全部署流程重启并验证，再允许运动。
+这不是型号、接线、电压或策略兼容性的自动转换工具。
+
+验证：IPC 与参数测试、Studio 协议交互测试、Agent 转发测试，以及 Linux
+robotd 的保存不改变活动后端回归测试。实机切换协议验收另行执行。
+
 ## 2026-11-24：逐舵机软件方向配置（API v40）
 
 Studio 每颗舵机卡片增加“配置方向”，页面顶部提供“应用软件方向”。配置方向是机体关节坐标与舵机刻度的符号约定，不是舵机相位寄存器，也不改变中位偏移。当前仅对已验证的 feetech-sts 后端开放，不推测其他型号的实现。

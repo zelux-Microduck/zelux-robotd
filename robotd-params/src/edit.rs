@@ -609,6 +609,27 @@ pub fn set_leg_id_mapping(
     document.write_through(&guard, &document.doc.to_string())
 }
 
+/// Save only the protocol, under the shared config lock. Full candidate validation rejects
+/// incompatible policy/IMU contracts; no model, calibration, serial port or baud is inferred.
+pub fn set_servo_protocol(path: &Path, protocol: &str, expected: &str) -> Result<(), String> {
+    if !matches!(protocol, "feetech-sts" | "dynamixel2") {
+        return Err("unsupported servo protocol".into());
+    }
+    let guard = lock(path)?;
+    let mut document = Model::load(path)?;
+    let params = Params::load(path, false).map_err(|e| e.to_string())?;
+    let current = match params.bus.protocol {
+        crate::BusProtocol::FeetechSts => "feetech-sts",
+        crate::BusProtocol::Dynamixel2 => "dynamixel2",
+    };
+    if current != expected {
+        return Err("servo protocol changed; refresh before saving".into());
+    }
+    let bus = document.doc.entry("bus").or_insert(toml_edit::table());
+    bus.as_table_mut().ok_or("bus is not a table")?["protocol"] = toml_edit::value(protocol);
+    document.write_through(&guard, &document.doc.to_string())
+}
+
 /// Directions are indexed by the canonical physical-ID order, even when legs are mirrored.
 pub fn set_servo_direction(
     path: &Path,
@@ -880,6 +901,29 @@ mod tests {
         set_servo_direction(&path, 6, -1, &saved.bus.feetech.directions).unwrap();
         let saved = Params::load(&path, true).unwrap();
         assert_eq!(&saved.bus.feetech.directions[5..7], &[-1, -1]);
+    }
+
+    #[test]
+    fn servo_protocol_is_cas_validated_and_preserves_calibration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        std::fs::write(&path, "# keep\n[bus]\nport = \"/dev/ttyS0\"\nprotocol = \"feetech-sts\"\n[bus.feetech]\np_scale = 0.2\n").unwrap();
+        set_servo_protocol(&path, "dynamixel2", "feetech-sts").unwrap();
+        let saved = Params::load(&path, false).unwrap();
+        assert_eq!(saved.bus.protocol, crate::BusProtocol::Dynamixel2);
+        assert_eq!(saved.bus.port, "/dev/ttyS0");
+        assert_eq!(saved.bus.feetech.p_scale, 0.2);
+        let before = std::fs::read(&path).unwrap();
+        assert!(set_servo_protocol(&path, "feetech-sts", "feetech-sts").is_err());
+        assert!(set_servo_protocol(&path, "unknown", "dynamixel2").is_err());
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# keep"));
+        set_servo_protocol(&path, "feetech-sts", "dynamixel2").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}\n[bus.imu]\nsource = \"imu-dxl\"\nmodel = \"qingmu-a1\"\n")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(set_servo_protocol(&path, "dynamixel2", "feetech-sts").is_err());
+        assert_eq!(before, std::fs::read(&path).unwrap());
     }
 
     fn model(text: &str) -> Model {

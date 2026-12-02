@@ -46,6 +46,7 @@ mod configure;
 mod duck;
 mod frame;
 mod imu_config;
+mod servo_config;
 mod imu_view;
 mod monitor;
 mod path_map;
@@ -123,6 +124,15 @@ struct Cli {
 /// `robotctl motors` later is additive rather than a restructure.
 #[derive(Subcommand, Debug)]
 enum Namespace {
+    /// Offline protocol configuration for the fixed local robot; never opens the motor bus.
+    ServoConfig {
+        #[arg(long, requires_all = ["expected", "confirmed"])]
+        protocol: Option<String>,
+        #[arg(long, requires = "protocol")]
+        expected: Option<String>,
+        #[arg(long, requires = "protocol")]
+        confirmed: bool,
+    },
     /// JSON IMU catalog/configuration. Saving never restarts the daemon.
     ImuStatus,
     ImuRestart {
@@ -4622,6 +4632,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Namespace::ImuStatus => {
             return imu_config::status(&cli.robot_socket);
+        }
+        Namespace::ServoConfig { protocol, expected, confirmed } => {
+            return servo_config::run(protocol.as_deref(), expected.as_deref(), confirmed)
+                .map_err(|e| Failure::new(exit::FAILED, e));
         }
         Namespace::ImuRestart { expected } => {
             return imu_config::restart(&cli.robot_socket, &expected)
