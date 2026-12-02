@@ -645,6 +645,8 @@ struct RobotState {
     /// Last explicit torque command in the active Studio lease. An explicit OFF must survive
     /// handoff: restore robotd's native RAM snapshot and enter Limp before normal targets resume.
     servo_maintenance_torque_off: AtomicBool,
+    /// A completed explicit relax; invalidated before initialization, driving or maintenance.
+    protocol_restart_relaxed: AtomicBool,
     /// Active servo protocol, for the typed Studio-session capability response.
     servo_bus_protocol: String,
     /// Fan-out for `robot.state`. Bounded and lossy by design — see [`STATE_BUFFER`].
@@ -843,6 +845,7 @@ impl RobotState {
             driver_session: Mutex::new(DriverLease::default()),
             servo_session_active: AtomicBool::new(false),
             servo_maintenance_torque_off: AtomicBool::new(false),
+            protocol_restart_relaxed: AtomicBool::new(false),
             servo_bus_protocol: match params.bus.protocol {
                 params::BusProtocol::Dynamixel2 => "dynamixel2".to_owned(),
                 params::BusProtocol::FeetechSts => "feetech-sts".to_owned(),
@@ -2371,6 +2374,9 @@ async fn control_loop<T: RobotIo>(
         // `known_positions` only advances on fresh ones, so a coasted tick cannot pretend to
         // know where the joints have moved to.
         let maintenance_at_tick_start = state.servo_session_active.load(Ordering::Acquire);
+        if maintenance_at_tick_start || intents.enabled() {
+            state.protocol_restart_relaxed.store(false, Ordering::Release);
+        }
         if trial && maintenance_at_tick_start {
             trial_homed = false;
             trial_home_samples = 0;
@@ -2450,6 +2456,7 @@ async fn control_loop<T: RobotIo>(
                 trial_fault = Some("initialization requires fresh feedback and a ready IMU".into());
             }
             Some(intents::PowerRequest::Init) => {
+                state.protocol_restart_relaxed.store(false, Ordering::Release);
                 if let Some(controller) = controller.as_mut() {
                     controller.reset_for_home();
                 }
@@ -2517,6 +2524,7 @@ async fn control_loop<T: RobotIo>(
             }
             Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
                 Ok(()) => {
+                    state.protocol_restart_relaxed.store(true, Ordering::Release);
                     tracing::warn!("robot.relax: torque off");
                     // Back to the start, so the next `init` or Start ramps from wherever the robot
                     // ends up rather than assuming it is still at the home pose.
@@ -2536,6 +2544,7 @@ async fn control_loop<T: RobotIo>(
                         intents.set_enabled(false);
                         trial_fault = Some(format!("relax failed; torque state unconfirmed: {e}"));
                     }
+                    state.protocol_restart_relaxed.store(false, Ordering::Release);
                     tracing::warn!(error = %e, "cannot cut torque; the robot is still powered")
                 }
             },
@@ -4979,6 +4988,79 @@ fn queue_skill(state: &RobotState, intents: &Intents, skill: &str) -> bool {
     }
 }
 
+/// Protocol selection edits startup configuration only; never sends trial packets on the bus.
+fn servo_protocol_request(p: &proto::ServoProtocolParams, state: &RobotState) -> serde_json::Value {
+    servo_protocol_request_with_restart(p, state, || {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(300));
+            match std::process::Command::new("systemctl")
+                .args(["--no-block", "restart", "robotd.service"]).status() {
+                Ok(status) if status.success() => {},
+                result => tracing::error!(?result, "cannot restart robotd to apply servo protocol"),
+            }
+        });
+    })
+}
+
+fn servo_protocol_request_with_restart(
+    p: &proto::ServoProtocolParams, state: &RobotState, restart: impl FnOnce(),
+) -> serde_json::Value {
+    let refused = |reason: String| serde_json::json!({"accepted": false, "reason": reason});
+    let load = || Params::load(&state.config_path, false).map_err(|e| e.to_string());
+    let name = |protocol| match protocol {
+        params::BusProtocol::FeetechSts => "feetech-sts",
+        params::BusProtocol::Dynamixel2 => "dynamixel2",
+    };
+    let parsed = match load() { Ok(p) => p, Err(e) => return refused(e) };
+    if let proto::ServoProtocolParams::Restart { expected, instance_id, confirmed, supported } = p {
+        if !confirmed || !supported {
+            return refused("confirm mechanical support and disconnected servo power before restarting".into());
+        }
+        if expected != name(parsed.bus.protocol) || instance_id != &state.imu_runtime.instance_id {
+            return refused("protocol or robotd instance changed; refresh before restarting".into());
+        }
+        if parsed.bus.protocol == state.servo_protocol {
+            return refused("no pending servo protocol to apply".into());
+        }
+        let safe = state.safe_to_restart();
+        if !safe.safe { return refused(safe.reason.unwrap_or_else(|| "robotd is busy".into())); }
+        if state.driver_session.lock().map_or(true, |session| session.owner.is_some())
+            || state.moving.load(Ordering::Relaxed)
+            || !state.protocol_restart_relaxed.load(Ordering::Acquire)
+            || state.execution.load().as_ref().is_some_and(|execution|
+                execution.policy_enabled || execution.state != "limp"
+                || execution.driver.as_ref().is_some_and(|d| d.armed || d.restore_pending))
+            || (state.started.elapsed().as_micros() as u64)
+                .saturating_sub(state.last_tick_us.load(Ordering::Relaxed)) > 250_000
+        { return refused("exit driving, relax and wait for fresh torque-OFF state before restarting".into()); }
+        restart();
+        return serde_json::json!({"accepted": true, "schema": "zelux.servo-protocol/v1", "restart_requested": true});
+    }
+    if let proto::ServoProtocolParams::Save { protocol, expected, confirmed } = p {
+        if !confirmed { return refused("operator confirmation is required".into()); }
+        let safe = state.safe_to_restart();
+        if !safe.safe { return refused(safe.reason.unwrap_or_else(|| "robotd is busy".into())); }
+        if state.driver_session.lock().map_or(true, |session| session.owner.is_some())
+            || state.execution.load().as_ref().is_some_and(|execution| execution.policy_enabled)
+            || state.moving.load(Ordering::Relaxed)
+        { return refused("exit driving and stop policy before saving servo protocol".into()); }
+        if let Err(e) = params::edit::set_servo_protocol(&state.config_path, protocol, expected) {
+            return refused(e);
+        }
+    }
+    let saved = match load() { Ok(p) => p, Err(e) => return refused(e) };
+    serde_json::json!({"accepted": true, "schema": "zelux.servo-protocol/v1",
+        "instance_id": state.imu_runtime.instance_id, "restart_supported": true,
+        "runtime": name(state.servo_protocol), "saved": name(saved.bus.protocol),
+        "pending_restart": saved.bus.protocol != state.servo_protocol,
+        "options": [{"value": "feetech-sts", "label": "飞特 STS（HD1910 等兼容型号）"},
+                    {"value": "dynamixel2", "label": "Dynamixel Protocol 2.0"}],
+        "maintenance_supported": state.servo_protocol == params::BusProtocol::FeetechSts,
+        "requires_feetech": parsed.policy.profile.is_hd1910()
+            || parsed.bus.imu.model == Some(params::ImuModel::QingmuA1),
+        "note": "仅保存；不在线切换、不自动重启、不写舵机寄存器。Dynamixel 寄存器维护尚不受 Studio 适配器支持。"})
+}
+
 /// Handle persistent servo software directions, without changing an active control loop.
 /// The Agent deliberately has a read-only filesystem view of /etc/robot.
 fn servo_directions_request(
@@ -5117,10 +5199,12 @@ fn servo_directions_request(
         Err(error) => return refused(format!("cannot confirm saved servo directions: {error}")),
     };
     let saved = saved_config.directions;
+    let mapping_safety = mapping_change_allowed(state);
     serde_json::json!({"accepted": true, "schema": "zelux.servo-directions/v1",
         "instance_id": state.imu_runtime.instance_id,
         "ids": IDS, "saved": saved, "runtime": state.servo_directions,
-        "mapping_change_safe": mapping_change_allowed(state).is_ok(),
+        "mapping_change_safe": mapping_safety.is_ok(),
+        "mapping_change_reason": mapping_safety.err(),
         "leg_mapping": {"saved": saved_config.leg_ids_mirrored, "runtime": state.leg_ids_mirrored,
             "joint_ids": duck_control::model::joint_ids(state.leg_ids_mirrored)},
         "pending_restart": saved != state.servo_directions || saved_config.leg_ids_mirrored != state.leg_ids_mirrored})
@@ -5134,21 +5218,27 @@ fn mapping_change_allowed(state: &RobotState) -> Result<(), String> {
     if state.driver_session.lock().map_err(|_| "driver session lock poisoned")?.owner.is_some() {
         return Err("exit driving before changing leg ID mapping".into());
     }
-    let execution = state
-        .execution
-        .load_full()
-        .ok_or("confirmed torque OFF required; relax first")?;
-    if execution.policy_enabled
+    // All profiles acknowledge an explicit relax through this latch. ExecutionHealth
+    // is trial-profile telemetry, not a prerequisite for configuring a new robot.
+    // Never infer torque OFF merely from absent telemetry or an unloaded policy.
+    if !state.protocol_restart_relaxed.load(Ordering::Acquire) {
+        return Err("confirmed torque OFF required; relax first".into());
+    }
+    if state.moving.load(Ordering::Relaxed) {
+        return Err("stop driving before changing leg ID mapping".into());
+    }
+    if (state.started.elapsed().as_micros() as u64)
+        .saturating_sub(state.last_tick_us.load(Ordering::Relaxed)) > 250_000
+    {
+        return Err("fresh control-loop confirmation required before changing leg ID mapping".into());
+    }
+    if state.execution.load_full().is_some_and(|execution| execution.policy_enabled
         || execution.state != "limp"
         || execution.fault.is_some()
         || execution
             .driver
             .as_ref()
-            .is_none_or(|d| d.armed || d.restore_pending)
-        || (state.started.elapsed().as_micros() as u64)
-            .saturating_sub(state.last_tick_us.load(Ordering::Relaxed))
-            > 250_000
-    {
+            .is_none_or(|d| d.armed || d.restore_pending)) {
         return Err("stop driving and confirm torque OFF before changing leg ID mapping".into());
     }
     Ok(())
@@ -5157,6 +5247,103 @@ fn mapping_change_allowed(state: &RobotState) -> Result<(), String> {
 #[cfg(test)]
 mod servo_direction_tests {
     use super::*;
+    #[test]
+    fn mapping_without_trial_telemetry_requires_completed_relax_and_fresh_idle_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let mut config = Params::default();
+        config.bus.protocol = params::BusProtocol::FeetechSts;
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let state = RobotState::new(&config, &path, false, false);
+        state.imu_simulated.store(false, Ordering::Relaxed);
+        assert!(state.execution.load_full().is_none());
+        let status = || servo_directions_request(&proto::ServoDirectionsParams::Status {}, &state);
+        assert_eq!(status()["mapping_change_safe"], false);
+        assert!(status()["mapping_change_reason"].as_str().unwrap().contains("relax"));
+        state.protocol_restart_relaxed.store(true, Ordering::Release);
+        assert_eq!(status()["mapping_change_safe"], true);
+        assert!(status()["mapping_change_reason"].is_null());
+        state.servo_session_active.store(true, Ordering::Release);
+        assert!(mapping_change_allowed(&state).is_err());
+        state.servo_session_active.store(false, Ordering::Release);
+        state.driver_session.lock().unwrap().owner = Some("driver".into());
+        assert!(mapping_change_allowed(&state).is_err());
+        state.driver_session.lock().unwrap().owner = None;
+        state.moving.store(true, Ordering::Relaxed);
+        state.fallen.store(true, Ordering::Relaxed);
+        assert!(mapping_change_allowed(&state).is_err());
+        state.moving.store(false, Ordering::Relaxed);
+        state.last_tick_us.store((state.started.elapsed().as_micros() as u64) + 1, Ordering::Relaxed);
+        let result = servo_directions_request(&proto::ServoDirectionsParams::MirrorLegs {
+            mirrored: true, expected_mirrored: false,
+            expected: config.bus.feetech.directions.clone(), confirmed: true,
+        }, &state);
+        assert_eq!(result["accepted"], true);
+        assert!(Params::load(&path, false).unwrap().bus.feetech.leg_ids_mirrored);
+        let mut stale = RobotState::new(&config, &path, false, false);
+        stale.started = Instant::now() - Duration::from_secs(1);
+        stale.protocol_restart_relaxed.store(true, Ordering::Release);
+        assert!(mapping_change_allowed(&stale).unwrap_err().contains("fresh"));
+    }
+    #[test]
+    fn protocol_restart_requires_confirmation_revision_and_completed_relax() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let mut config = Params::default();
+        config.bus.protocol = params::BusProtocol::FeetechSts;
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let state = RobotState::new(&config, &path, false, false);
+        let request = |expected: &str, confirmed, supported| proto::ServoProtocolParams::Restart {
+            expected: expected.into(), instance_id: state.imu_runtime.instance_id.clone(), confirmed, supported,
+        };
+        let called = std::cell::Cell::new(false);
+        let run = |p: &proto::ServoProtocolParams| servo_protocol_request_with_restart(p, &state, || called.set(true));
+        assert_eq!(run(&request("feetech-sts", true, true))["accepted"], false, "no pending change");
+        params::edit::set_servo_protocol(&path, "dynamixel2", "feetech-sts").unwrap();
+        for p in [request("dynamixel2", false, true), request("dynamixel2", true, false),
+            request("feetech-sts", true, true)] {
+            assert_eq!(run(&p)["accepted"], false);
+        }
+        assert_eq!(run(&request("dynamixel2", true, true))["accepted"], false, "no completed relax");
+        state.protocol_restart_relaxed.store(true, Ordering::Release);
+        state.servo_session_active.store(true, Ordering::Release);
+        assert_eq!(run(&request("dynamixel2", true, true))["accepted"], false);
+        state.servo_session_active.store(false, Ordering::Release);
+        state.moving.store(true, Ordering::Relaxed);
+        assert_eq!(run(&request("dynamixel2", true, true))["accepted"], false);
+        state.moving.store(false, Ordering::Relaxed);
+        let stale = proto::ServoProtocolParams::Restart { expected: "dynamixel2".into(),
+            instance_id: "stale".into(), confirmed: true, supported: true };
+        assert_eq!(run(&stale)["accepted"], false);
+        assert!(!called.get());
+        assert_eq!(run(&request("dynamixel2", true, true))["restart_requested"], true);
+        assert!(called.get());
+        assert_eq!(state.servo_protocol, params::BusProtocol::FeetechSts, "request does not hot-switch");
+    }
+    #[test]
+    fn protocol_status_and_save_do_not_change_active_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("robotd.toml");
+        let mut config = Params::default();
+        config.bus.protocol = params::BusProtocol::FeetechSts;
+        std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+        let state = RobotState::new(&config, &path, false, false);
+        let request = |confirmed| proto::ServoProtocolParams::Save {
+            protocol: "dynamixel2".into(), expected: "feetech-sts".into(), confirmed,
+        };
+        assert_eq!(servo_protocol_request(&request(false), &state)["accepted"], false);
+        let saved = servo_protocol_request(&request(true), &state);
+        assert_eq!(saved["accepted"], true);
+        assert_eq!(saved["runtime"], "feetech-sts");
+        assert_eq!(saved["saved"], "dynamixel2");
+        assert_eq!(saved["pending_restart"], true);
+        assert_eq!(servo_protocol_request(&request(true), &state)["accepted"], false);
+        state.servo_session_active.store(true, Ordering::Release);
+        let back = proto::ServoProtocolParams::Save {
+            protocol: "feetech-sts".into(), expected: "dynamixel2".into(), confirmed: true,
+        };
+        assert_eq!(servo_protocol_request(&back, &state)["accepted"], false);
+    }
     #[test]
     fn leg_mapping_is_revision_checked_persistent_and_requires_confirmed_relax() {
         let dir = tempfile::tempdir().unwrap();
@@ -5182,6 +5369,9 @@ mod servo_direction_tests {
             "battery_raw_v": null, "battery_age_ms": null
         })).unwrap();
         state.execution.store(Some(Arc::new(execution)));
+        assert_eq!(servo_directions_request(&mirror, &state)["accepted"], false,
+            "limp telemetry alone is not a completed relax");
+        state.protocol_restart_relaxed.store(true, Ordering::Release);
         let saved = servo_directions_request(&mirror, &state);
         assert_eq!(saved["accepted"], true);
         assert_eq!(saved["leg_mapping"]["runtime"], false);
@@ -6333,6 +6523,9 @@ fn dispatch_with_peer(
         }
         proto::Call::RobotServoDirections(params) => {
             proto::Response::ok(Some(id), &servo_directions_request(params, state))
+        }
+        proto::Call::RobotServoProtocol(params) => {
+            proto::Response::ok(Some(id), &servo_protocol_request(params, state))
         }
         proto::Call::RobotRestartImu(params) => {
             let result = restart_imu_request(params, state);
@@ -10463,6 +10656,7 @@ mod tests {
             assert!(state.health().degraded);
             assert!(!state.homed.load(Ordering::Relaxed));
             assert!(!intents.enabled());
+            assert!(!state.protocol_restart_relaxed.load(Ordering::Acquire));
             intents.request_relax();
             loop {
                 if state.health().execution.is_some_and(|e| e.fault.is_none()) {
@@ -10472,6 +10666,7 @@ mod tests {
             }
             assert_eq!(state.health().execution.unwrap().state, "limp");
             assert!(!intents.enabled());
+            assert!(state.protocol_restart_relaxed.load(Ordering::Acquire));
         })
         .await
         .expect("fault must be published and cleared after successful relax");
@@ -10717,6 +10912,7 @@ mod tests {
 
         let (torque, writes) = rx.recv().unwrap();
         assert_eq!(torque, Some(false), "relax left the joints powered");
+        assert!(s.protocol_restart_relaxed.load(Ordering::Acquire));
         assert_eq!(writes, 2, "expected one on and one off, got {writes}");
         assert!(
             !s.homed.load(Ordering::Relaxed),

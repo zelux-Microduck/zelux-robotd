@@ -231,6 +231,7 @@ fn permits(call: &proto::Call) -> bool {
         | RobotRemoteSessionActive
         | RobotConfigureImu(_)
         | RobotServoDirections(_)
+        | RobotServoProtocol(_)
         | RobotServoSession(_)
         | RobotDriverSession(_)
         | RobotRestartImu(_) => false,

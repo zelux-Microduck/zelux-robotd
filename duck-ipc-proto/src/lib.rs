@@ -368,7 +368,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// v40: robot.servoDirections provides persistent, revision-checked software direction management.
 /// v43: connection-owned robot.driverSession arbitrates web and physical controllers.
 // v44: exported HD1910 per-network contracts and explicit skills profile.
-pub const API_VERSION: u32 = 44;
+// v45: persistent, validated servo bus protocol selection (no live switching).
+// v46: explicitly confirmed, revision-checked servo protocol restart.
+pub const API_VERSION: u32 = 46;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -519,6 +521,7 @@ pub mod method {
     pub const ROBOT_HEALTH: &str = "robot.health";
     /// Change the selected IMU model or mounting correction through robotd.
     pub const ROBOT_CONFIGURE_IMU: &str = "robot.imu.configure";
+    pub const ROBOT_SERVO_PROTOCOL: &str = "robot.servoProtocol";
     pub const ROBOT_SERVO_DIRECTIONS: &str = "robot.servoDirections";
     /// Request a safety-checked restart of robotd to apply saved IMU settings.
     pub const ROBOT_RESTART_IMU: &str = "robot.imu.restart";
@@ -938,6 +941,7 @@ pub enum Call {
     RobotHealth,
     /// Change the persistent IMU model or mounting correction. Does not restart robotd.
     RobotConfigureImu(ImuConfigParams),
+    RobotServoProtocol(ServoProtocolParams),
     RobotServoDirections(ServoDirectionsParams),
     /// Restart robotd to apply saved IMU settings.
     RobotRestartImu(ImuRestartParams),
@@ -1136,6 +1140,7 @@ impl Call {
             Call::RobotSafeToRestart => method::ROBOT_SAFE_TO_RESTART,
             Call::RobotHealth => method::ROBOT_HEALTH,
             Call::RobotConfigureImu(_) => method::ROBOT_CONFIGURE_IMU,
+            Call::RobotServoProtocol(_) => method::ROBOT_SERVO_PROTOCOL,
             Call::RobotServoDirections(_) => method::ROBOT_SERVO_DIRECTIONS,
             Call::RobotRestartImu(_) => method::ROBOT_RESTART_IMU,
             Call::RobotModelApi => method::ROBOT_MODEL_API,
@@ -1225,6 +1230,7 @@ impl Call {
                 | Call::RobotShutdown
                 // Persistent IMU configuration; the caller still has to request a safe restart.
                 | Call::RobotConfigureImu(_)
+                | Call::RobotServoProtocol(_)
                 | Call::RobotServoDirections(_)
                 | Call::RobotRestartImu(_)
                 | Call::RobotServoSession(_)
@@ -1325,6 +1331,7 @@ impl Call {
             Call::RobotSafeToRestart
             | Call::RobotHealth
             | Call::RobotConfigureImu(_)
+            | Call::RobotServoProtocol(_)
             | Call::RobotServoDirections(_)
             | Call::RobotRestartImu(_)
             | Call::RobotModelApi
@@ -1482,6 +1489,7 @@ impl Call {
             Call::RobotSetSkill(p) => encode(p),
             Call::RobotRemoveSkill(p) => encode(p),
             Call::RobotConfigureImu(p) => encode(p),
+            Call::RobotServoProtocol(p) => encode(p),
             Call::RobotServoDirections(p) => encode(p),
             Call::RobotRestartImu(p) => encode(p),
             Call::RobotServoSession(p) => encode(p),
@@ -1547,6 +1555,7 @@ impl Call {
             method::ROBOT_SAFE_TO_RESTART => Call::RobotSafeToRestart,
             method::ROBOT_HEALTH => Call::RobotHealth,
             method::ROBOT_CONFIGURE_IMU => Call::RobotConfigureImu(decode(params)?),
+            method::ROBOT_SERVO_PROTOCOL => Call::RobotServoProtocol(decode(params)?),
             method::ROBOT_SERVO_DIRECTIONS => Call::RobotServoDirections(decode(params)?),
             method::ROBOT_RESTART_IMU => Call::RobotRestartImu(decode(params)?),
             method::ROBOT_MODEL_API => Call::RobotModelApi,
@@ -1688,6 +1697,7 @@ pub mod test_support {
             Call::RobotSafeToRestart,
             Call::RobotHealth,
             Call::RobotServoDirections(ServoDirectionsParams::Status {}),
+            Call::RobotServoProtocol(ServoProtocolParams::Status {}),
             Call::RobotConfigureImu(ImuConfigParams {
                 config_path: "/etc/robot/robotd.toml".into(),
                 model: Some("qingmu-a1".into()),
@@ -3359,6 +3369,15 @@ pub enum ServoDirectionsParams {
         #[serde(default)]
         expected_leg_ids_mirrored: Option<bool>,
     },
+}
+
+/// Persistent protocol selection. Saving never switches the active bus or restarts services.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ServoProtocolParams {
+    Status {},
+    Save { protocol: String, expected: String, confirmed: bool },
+    Restart { expected: String, instance_id: String, confirmed: bool, supported: bool },
 }
 
 /// Explicit, revision-checked request to apply saved IMU settings by restarting robotd.
@@ -5506,7 +5525,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            72,
+            73,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -5757,6 +5776,7 @@ mod tests {
                 method::SELECT,
                 method::PIN,
                 method::ROBOT_SERVO_DIRECTIONS,
+                method::ROBOT_SERVO_PROTOCOL,
                 method::ROBOT_CONFIGURE_IMU,
                 method::ROBOT_RESTART_IMU,
                 method::ROBOT_SERVO_SESSION,
