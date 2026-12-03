@@ -236,8 +236,10 @@ mod tests {
     }
     #[test]
     fn home_requires_measured_stationary_joints_not_just_elapsed_time() {
-        let mut s = Sensors::default();
-        s.positions = DEFAULT_POSITION;
+        let mut s = Sensors {
+            positions: DEFAULT_POSITION,
+            ..Sensors::default()
+        };
         assert!(home_measured(&s));
         s.velocities[0] = 0.6;
         assert!(!home_measured(&s));
