@@ -3376,8 +3376,17 @@ pub enum ServoDirectionsParams {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServoProtocolParams {
     Status {},
-    Save { protocol: String, expected: String, confirmed: bool },
-    Restart { expected: String, instance_id: String, confirmed: bool, supported: bool },
+    Save {
+        protocol: String,
+        expected: String,
+        confirmed: bool,
+    },
+    Restart {
+        expected: String,
+        instance_id: String,
+        confirmed: bool,
+        supported: bool,
+    },
 }
 
 /// Explicit, revision-checked request to apply saved IMU settings by restarting robotd.

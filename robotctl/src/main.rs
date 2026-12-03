@@ -46,10 +46,10 @@ mod configure;
 mod duck;
 mod frame;
 mod imu_config;
-mod servo_config;
 mod imu_view;
 mod monitor;
 mod path_map;
+mod servo_config;
 mod show;
 
 /// Exit codes. Stable — CI asserts on these.
@@ -4633,7 +4633,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Namespace::ImuStatus => {
             return imu_config::status(&cli.robot_socket);
         }
-        Namespace::ServoConfig { protocol, expected, confirmed } => {
+        Namespace::ServoConfig {
+            protocol,
+            expected,
+            confirmed,
+        } => {
             return servo_config::run(protocol.as_deref(), expected.as_deref(), confirmed)
                 .map_err(|e| Failure::new(exit::FAILED, e));
         }

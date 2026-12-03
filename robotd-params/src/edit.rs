@@ -920,7 +920,11 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("# keep"));
         set_servo_protocol(&path, "feetech-sts", "dynamixel2").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, format!("{text}\n[bus.imu]\nsource = \"imu-dxl\"\nmodel = \"qingmu-a1\"\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{text}\n[bus.imu]\nsource = \"imu-dxl\"\nmodel = \"qingmu-a1\"\n"),
+        )
+        .unwrap();
         let before = std::fs::read(&path).unwrap();
         assert!(set_servo_protocol(&path, "dynamixel2", "feetech-sts").is_err());
         assert_eq!(before, std::fs::read(&path).unwrap());

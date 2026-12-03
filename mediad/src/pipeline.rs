@@ -1933,11 +1933,18 @@ fn wire_consumers(
         sink.connect("consumer-removed", false, move |_| {
             // `fetch_update` rather than `fetch_sub`, so a spurious removal cannot wrap the count
             // around to four billion viewers.
-            let _ = leaving.fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |current| Some(current.saturating_sub(1)),
-            );
+            let mut current = leaving.load(std::sync::atomic::Ordering::Relaxed);
+            while current != 0 {
+                match leaving.compare_exchange_weak(
+                    current,
+                    current - 1,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
             None
         });
     } else {
