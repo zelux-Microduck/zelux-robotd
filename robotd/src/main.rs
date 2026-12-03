@@ -10866,12 +10866,12 @@ mod tests {
             }
             intents.request_init();
             loop {
-                if let Some(e) = state.health().execution {
-                    if e.fault.is_some() {
-                        assert_eq!(e.state, "fault");
-                        assert!(e.fault.unwrap().contains("injected torque failure"));
-                        break;
-                    }
+                if let Some(e) = state.health().execution
+                    && let Some(fault) = e.fault
+                {
+                    assert_eq!(e.state, "fault");
+                    assert!(fault.contains("injected torque failure"));
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -10931,12 +10931,12 @@ mod tests {
             }
             intents.request_relax();
             loop {
-                if let Some(e) = state.health().execution {
-                    if e.fault.is_some() {
-                        assert_eq!(e.state, "fault");
-                        assert!(e.fault.unwrap().contains("injected torque failure"));
-                        break;
-                    }
+                if let Some(e) = state.health().execution
+                    && let Some(fault) = e.fault
+                {
+                    assert_eq!(e.state, "fault");
+                    assert!(fault.contains("injected torque failure"));
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
