@@ -1870,12 +1870,15 @@ fn candidate_params(
 }
 
 fn validate_hd1910_skill(path: &std::path::Path, slot: &str) -> Result<(), PolicyError> {
-    let expected = params::policy_profile::skill_sha256(slot).ok_or_else(||
-        PolicyError::Inference(format!("unsupported HD1910 skill: {slot}")))?;
+    let expected = params::policy_profile::skill_sha256(slot)
+        .ok_or_else(|| PolicyError::Inference(format!("unsupported HD1910 skill: {slot}")))?;
     duck_control::policy::validate_digest(path, expected)?;
-    let contract = duck_control::deployment::Contract::load(path).map_err(PolicyError::Inference)?;
+    let contract =
+        duck_control::deployment::Contract::load(path).map_err(PolicyError::Inference)?;
     if contract.slot != slot || contract.firmware_p != 5 {
-        return Err(PolicyError::Inference(format!("{slot}: exported slot or firmware gain does not match")));
+        return Err(PolicyError::Inference(format!(
+            "{slot}: exported slot or firmware gain does not match"
+        )));
     }
     Ok(())
 }
@@ -1898,8 +1901,10 @@ fn try_controller(
         )?;
     }
     if policy_cfg.profile == params::PolicyProfile::Hd1910SkillsV1 {
-        for (slot, path) in [("sitstand", policy_cfg.sitstand.as_ref()),
-                             ("ground_pick", policy_cfg.ground_pick.as_ref())] {
+        for (slot, path) in [
+            ("sitstand", policy_cfg.sitstand.as_ref()),
+            ("ground_pick", policy_cfg.ground_pick.as_ref()),
+        ] {
             if let Some(path) = path {
                 validate_hd1910_skill(path, slot)?;
             }
@@ -1910,16 +1915,25 @@ fn try_controller(
             }
         }
         if let Some(path) = policy_cfg.sitstand.as_ref() {
-            let contract = duck_control::deployment::Contract::load(path).map_err(PolicyError::Inference)?;
-            if policy_cfg.sitstand_ramp_s != contract.sit_ramp_s || policy_cfg.sitstand_rise_s != 1.0 {
-                return Err(PolicyError::Inference("sitstand requires exported ramp and 1-second rise".into()));
+            let contract =
+                duck_control::deployment::Contract::load(path).map_err(PolicyError::Inference)?;
+            if policy_cfg.sitstand_ramp_s != contract.sit_ramp_s
+                || policy_cfg.sitstand_rise_s != 1.0
+            {
+                return Err(PolicyError::Inference(
+                    "sitstand requires exported ramp and 1-second rise".into(),
+                ));
             }
         }
         if policy_cfg.ground_pick.is_some()
-            && (policy_cfg.ground_pick_period != 4.0 || policy_cfg.ground_pick_end_phase != 0.7
-                || policy_cfg.ground_pick_action_scale != 1.0 || policy_cfg.ground_pick_gain_ratio != 1.0)
+            && (policy_cfg.ground_pick_period != 4.0
+                || policy_cfg.ground_pick_end_phase != 0.7
+                || policy_cfg.ground_pick_action_scale != 1.0
+                || policy_cfg.ground_pick_gain_ratio != 1.0)
         {
-            return Err(PolicyError::Inference("ground pick requires exported 4-second cycle, cutoff 0.7 and scale/gain 1".into()));
+            return Err(PolicyError::Inference(
+                "ground pick requires exported 4-second cycle, cutoff 0.7 and scale/gain 1".into(),
+            ));
         }
     }
     {
@@ -2375,7 +2389,9 @@ async fn control_loop<T: RobotIo>(
         // know where the joints have moved to.
         let maintenance_at_tick_start = state.servo_session_active.load(Ordering::Acquire);
         if maintenance_at_tick_start || intents.enabled() {
-            state.protocol_restart_relaxed.store(false, Ordering::Release);
+            state
+                .protocol_restart_relaxed
+                .store(false, Ordering::Release);
         }
         if trial && maintenance_at_tick_start {
             trial_homed = false;
@@ -2439,10 +2455,14 @@ async fn control_loop<T: RobotIo>(
         // still-set `enabled` flag wins — `request_relax` clears that flag, and reading the request
         // first means the order cannot invert.
         match intents.take_power_request() {
-            Some(intents::PowerRequest::Init) if state.leg_mapping_pending.load(Ordering::Acquire) => {
+            Some(intents::PowerRequest::Init)
+                if state.leg_mapping_pending.load(Ordering::Acquire) =>
+            {
                 intents.set_enabled(false);
                 snapshot.enabled = false;
-                tracing::warn!("initialization ignored until saved leg ID mapping is applied by restart");
+                tracing::warn!(
+                    "initialization ignored until saved leg ID mapping is applied by restart"
+                );
             }
             // The power-off has been asked for and torque is off. Standing the robot up now would
             // hand the poweroff a robot mid-ramp, stiff, which is the outcome the sit exists to
@@ -2456,7 +2476,9 @@ async fn control_loop<T: RobotIo>(
                 trial_fault = Some("initialization requires fresh feedback and a ready IMU".into());
             }
             Some(intents::PowerRequest::Init) => {
-                state.protocol_restart_relaxed.store(false, Ordering::Release);
+                state
+                    .protocol_restart_relaxed
+                    .store(false, Ordering::Release);
                 if let Some(controller) = controller.as_mut() {
                     controller.reset_for_home();
                 }
@@ -2473,7 +2495,9 @@ async fn control_loop<T: RobotIo>(
                     // anything else can be tested.
                     (Bringup::Limp, Some(sensors)) => match safety.set_torque(true) {
                         Ok(()) => {
-                            if !trial && seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand())
+                            if !trial
+                                && seated_boot
+                                && controller.as_ref().is_some_and(|c| c.has_sitstand())
                             {
                                 seated_boot = false;
                                 tracing::warn!(
@@ -2524,7 +2548,9 @@ async fn control_loop<T: RobotIo>(
             }
             Some(intents::PowerRequest::Relax) => match safety.set_torque(false) {
                 Ok(()) => {
-                    state.protocol_restart_relaxed.store(true, Ordering::Release);
+                    state
+                        .protocol_restart_relaxed
+                        .store(true, Ordering::Release);
                     tracing::warn!("robot.relax: torque off");
                     // Back to the start, so the next `init` or Start ramps from wherever the robot
                     // ends up rather than assuming it is still at the home pose.
@@ -2544,7 +2570,9 @@ async fn control_loop<T: RobotIo>(
                         intents.set_enabled(false);
                         trial_fault = Some(format!("relax failed; torque state unconfirmed: {e}"));
                     }
-                    state.protocol_restart_relaxed.store(false, Ordering::Release);
+                    state
+                        .protocol_restart_relaxed
+                        .store(false, Ordering::Release);
                     tracing::warn!(error = %e, "cannot cut torque; the robot is still powered")
                 }
             },
@@ -3077,7 +3105,10 @@ async fn control_loop<T: RobotIo>(
         {
             match safety.set_torque(true) {
                 Ok(()) => {
-                    if !trial && seated_boot && controller.as_ref().is_some_and(|c| c.has_sitstand()) {
+                    if !trial
+                        && seated_boot
+                        && controller.as_ref().is_some_and(|c| c.has_sitstand())
+                    {
                         // Seated boot: hold the seat and rise via the sitstand network —
                         // the linear ramp would drag folded legs sideways through the floor.
                         seated_boot = false;
@@ -3322,9 +3353,7 @@ async fn control_loop<T: RobotIo>(
             // fires again within a few ticks, and resetting then re-introduces exactly the
             // discontinuity the reset is for: a zeroed action the policy observes, and a
             // low-pass filter with no anchor.
-            if reset
-                && let Some(controller) = controller.as_mut()
-            {
+            if reset && let Some(controller) = controller.as_mut() {
                 if trial {
                     controller.reset_from_hold(trial_previous_target);
                 } else {
@@ -3835,7 +3864,9 @@ async fn control_loop<T: RobotIo>(
             state.execution.store(Some(Arc::new(proto::ExecutionHealth {
                 profile: if policy_cfg.profile == params::PolicyProfile::Hd1910SkillsV1 {
                     "hd1910-skills-v1".into()
-                } else { "hd1910-walk-v2".into() },
+                } else {
+                    "hd1910-walk-v2".into()
+                },
                 policy_enabled: intents.enabled(),
                 state: if trial_fault.is_some() {
                     "fault"
@@ -4994,8 +5025,10 @@ fn servo_protocol_request(p: &proto::ServoProtocolParams, state: &RobotState) ->
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(300));
             match std::process::Command::new("systemctl")
-                .args(["--no-block", "restart", "robotd.service"]).status() {
-                Ok(status) if status.success() => {},
+                .args(["--no-block", "restart", "robotd.service"])
+                .status()
+            {
+                Ok(status) if status.success() => {}
                 result => tracing::error!(?result, "cannot restart robotd to apply servo protocol"),
             }
         });
@@ -5003,7 +5036,9 @@ fn servo_protocol_request(p: &proto::ServoProtocolParams, state: &RobotState) ->
 }
 
 fn servo_protocol_request_with_restart(
-    p: &proto::ServoProtocolParams, state: &RobotState, restart: impl FnOnce(),
+    p: &proto::ServoProtocolParams,
+    state: &RobotState,
+    restart: impl FnOnce(),
 ) -> serde_json::Value {
     let refused = |reason: String| serde_json::json!({"accepted": false, "reason": reason});
     let load = || Params::load(&state.config_path, false).map_err(|e| e.to_string());
@@ -5011,44 +5046,93 @@ fn servo_protocol_request_with_restart(
         params::BusProtocol::FeetechSts => "feetech-sts",
         params::BusProtocol::Dynamixel2 => "dynamixel2",
     };
-    let parsed = match load() { Ok(p) => p, Err(e) => return refused(e) };
-    if let proto::ServoProtocolParams::Restart { expected, instance_id, confirmed, supported } = p {
+    let parsed = match load() {
+        Ok(p) => p,
+        Err(e) => return refused(e),
+    };
+    if let proto::ServoProtocolParams::Restart {
+        expected,
+        instance_id,
+        confirmed,
+        supported,
+    } = p
+    {
         if !confirmed || !supported {
-            return refused("confirm mechanical support and disconnected servo power before restarting".into());
+            return refused(
+                "confirm mechanical support and disconnected servo power before restarting".into(),
+            );
         }
         if expected != name(parsed.bus.protocol) || instance_id != &state.imu_runtime.instance_id {
-            return refused("protocol or robotd instance changed; refresh before restarting".into());
+            return refused(
+                "protocol or robotd instance changed; refresh before restarting".into(),
+            );
         }
         if parsed.bus.protocol == state.servo_protocol {
             return refused("no pending servo protocol to apply".into());
         }
         let safe = state.safe_to_restart();
-        if !safe.safe { return refused(safe.reason.unwrap_or_else(|| "robotd is busy".into())); }
-        if state.driver_session.lock().map_or(true, |session| session.owner.is_some())
+        if !safe.safe {
+            return refused(safe.reason.unwrap_or_else(|| "robotd is busy".into()));
+        }
+        if state
+            .driver_session
+            .lock()
+            .map_or(true, |session| session.owner.is_some())
             || state.moving.load(Ordering::Relaxed)
             || !state.protocol_restart_relaxed.load(Ordering::Acquire)
-            || state.execution.load().as_ref().is_some_and(|execution|
-                execution.policy_enabled || execution.state != "limp"
-                || execution.driver.as_ref().is_some_and(|d| d.armed || d.restore_pending))
+            || state.execution.load().as_ref().is_some_and(|execution| {
+                execution.policy_enabled
+                    || execution.state != "limp"
+                    || execution
+                        .driver
+                        .as_ref()
+                        .is_some_and(|d| d.armed || d.restore_pending)
+            })
             || (state.started.elapsed().as_micros() as u64)
-                .saturating_sub(state.last_tick_us.load(Ordering::Relaxed)) > 250_000
-        { return refused("exit driving, relax and wait for fresh torque-OFF state before restarting".into()); }
+                .saturating_sub(state.last_tick_us.load(Ordering::Relaxed))
+                > 250_000
+        {
+            return refused(
+                "exit driving, relax and wait for fresh torque-OFF state before restarting".into(),
+            );
+        }
         restart();
         return serde_json::json!({"accepted": true, "schema": "zelux.servo-protocol/v1", "restart_requested": true});
     }
-    if let proto::ServoProtocolParams::Save { protocol, expected, confirmed } = p {
-        if !confirmed { return refused("operator confirmation is required".into()); }
+    if let proto::ServoProtocolParams::Save {
+        protocol,
+        expected,
+        confirmed,
+    } = p
+    {
+        if !confirmed {
+            return refused("operator confirmation is required".into());
+        }
         let safe = state.safe_to_restart();
-        if !safe.safe { return refused(safe.reason.unwrap_or_else(|| "robotd is busy".into())); }
-        if state.driver_session.lock().map_or(true, |session| session.owner.is_some())
-            || state.execution.load().as_ref().is_some_and(|execution| execution.policy_enabled)
+        if !safe.safe {
+            return refused(safe.reason.unwrap_or_else(|| "robotd is busy".into()));
+        }
+        if state
+            .driver_session
+            .lock()
+            .map_or(true, |session| session.owner.is_some())
+            || state
+                .execution
+                .load()
+                .as_ref()
+                .is_some_and(|execution| execution.policy_enabled)
             || state.moving.load(Ordering::Relaxed)
-        { return refused("exit driving and stop policy before saving servo protocol".into()); }
+        {
+            return refused("exit driving and stop policy before saving servo protocol".into());
+        }
         if let Err(e) = params::edit::set_servo_protocol(&state.config_path, protocol, expected) {
             return refused(e);
         }
     }
-    let saved = match load() { Ok(p) => p, Err(e) => return refused(e) };
+    let saved = match load() {
+        Ok(p) => p,
+        Err(e) => return refused(e),
+    };
     serde_json::json!({"accepted": true, "schema": "zelux.servo-protocol/v1",
         "instance_id": state.imu_runtime.instance_id, "restart_supported": true,
         "runtime": name(state.servo_protocol), "saved": name(saved.bus.protocol),
@@ -5119,7 +5203,9 @@ fn servo_directions_request(
             ) {
                 return refused(reason);
             }
-            state.leg_mapping_pending.store(*mirrored != state.leg_ids_mirrored, Ordering::Release);
+            state
+                .leg_mapping_pending
+                .store(*mirrored != state.leg_ids_mirrored, Ordering::Release);
         }
         ServoDirectionsParams::Save {
             servo_id,
@@ -5215,7 +5301,13 @@ fn mapping_change_allowed(state: &RobotState) -> Result<(), String> {
     if !safe.safe {
         return Err(safe.reason.unwrap_or_else(|| "robotd is busy".into()));
     }
-    if state.driver_session.lock().map_err(|_| "driver session lock poisoned")?.owner.is_some() {
+    if state
+        .driver_session
+        .lock()
+        .map_err(|_| "driver session lock poisoned")?
+        .owner
+        .is_some()
+    {
         return Err("exit driving before changing leg ID mapping".into());
     }
     // All profiles acknowledge an explicit relax through this latch. ExecutionHealth
@@ -5228,17 +5320,22 @@ fn mapping_change_allowed(state: &RobotState) -> Result<(), String> {
         return Err("stop driving before changing leg ID mapping".into());
     }
     if (state.started.elapsed().as_micros() as u64)
-        .saturating_sub(state.last_tick_us.load(Ordering::Relaxed)) > 250_000
+        .saturating_sub(state.last_tick_us.load(Ordering::Relaxed))
+        > 250_000
     {
-        return Err("fresh control-loop confirmation required before changing leg ID mapping".into());
+        return Err(
+            "fresh control-loop confirmation required before changing leg ID mapping".into(),
+        );
     }
-    if state.execution.load_full().is_some_and(|execution| execution.policy_enabled
-        || execution.state != "limp"
-        || execution.fault.is_some()
-        || execution
-            .driver
-            .as_ref()
-            .is_none_or(|d| d.armed || d.restore_pending)) {
+    if state.execution.load_full().is_some_and(|execution| {
+        execution.policy_enabled
+            || execution.state != "limp"
+            || execution.fault.is_some()
+            || execution
+                .driver
+                .as_ref()
+                .is_none_or(|d| d.armed || d.restore_pending)
+    }) {
         return Err("stop driving and confirm torque OFF before changing leg ID mapping".into());
     }
     Ok(())
@@ -5259,8 +5356,15 @@ mod servo_direction_tests {
         assert!(state.execution.load_full().is_none());
         let status = || servo_directions_request(&proto::ServoDirectionsParams::Status {}, &state);
         assert_eq!(status()["mapping_change_safe"], false);
-        assert!(status()["mapping_change_reason"].as_str().unwrap().contains("relax"));
-        state.protocol_restart_relaxed.store(true, Ordering::Release);
+        assert!(
+            status()["mapping_change_reason"]
+                .as_str()
+                .unwrap()
+                .contains("relax")
+        );
+        state
+            .protocol_restart_relaxed
+            .store(true, Ordering::Release);
         assert_eq!(status()["mapping_change_safe"], true);
         assert!(status()["mapping_change_reason"].is_null());
         state.servo_session_active.store(true, Ordering::Release);
@@ -5273,17 +5377,37 @@ mod servo_direction_tests {
         state.fallen.store(true, Ordering::Relaxed);
         assert!(mapping_change_allowed(&state).is_err());
         state.moving.store(false, Ordering::Relaxed);
-        state.last_tick_us.store((state.started.elapsed().as_micros() as u64) + 1, Ordering::Relaxed);
-        let result = servo_directions_request(&proto::ServoDirectionsParams::MirrorLegs {
-            mirrored: true, expected_mirrored: false,
-            expected: config.bus.feetech.directions.clone(), confirmed: true,
-        }, &state);
+        state.last_tick_us.store(
+            (state.started.elapsed().as_micros() as u64) + 1,
+            Ordering::Relaxed,
+        );
+        let result = servo_directions_request(
+            &proto::ServoDirectionsParams::MirrorLegs {
+                mirrored: true,
+                expected_mirrored: false,
+                expected: config.bus.feetech.directions.clone(),
+                confirmed: true,
+            },
+            &state,
+        );
         assert_eq!(result["accepted"], true);
-        assert!(Params::load(&path, false).unwrap().bus.feetech.leg_ids_mirrored);
+        assert!(
+            Params::load(&path, false)
+                .unwrap()
+                .bus
+                .feetech
+                .leg_ids_mirrored
+        );
         let mut stale = RobotState::new(&config, &path, false, false);
         stale.started = Instant::now() - Duration::from_secs(1);
-        stale.protocol_restart_relaxed.store(true, Ordering::Release);
-        assert!(mapping_change_allowed(&stale).unwrap_err().contains("fresh"));
+        stale
+            .protocol_restart_relaxed
+            .store(true, Ordering::Release);
+        assert!(
+            mapping_change_allowed(&stale)
+                .unwrap_err()
+                .contains("fresh")
+        );
     }
     #[test]
     fn protocol_restart_requires_confirmation_revision_and_completed_relax() {
@@ -5294,31 +5418,60 @@ mod servo_direction_tests {
         std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
         let state = RobotState::new(&config, &path, false, false);
         let request = |expected: &str, confirmed, supported| proto::ServoProtocolParams::Restart {
-            expected: expected.into(), instance_id: state.imu_runtime.instance_id.clone(), confirmed, supported,
+            expected: expected.into(),
+            instance_id: state.imu_runtime.instance_id.clone(),
+            confirmed,
+            supported,
         };
         let called = std::cell::Cell::new(false);
-        let run = |p: &proto::ServoProtocolParams| servo_protocol_request_with_restart(p, &state, || called.set(true));
-        assert_eq!(run(&request("feetech-sts", true, true))["accepted"], false, "no pending change");
+        let run = |p: &proto::ServoProtocolParams| {
+            servo_protocol_request_with_restart(p, &state, || called.set(true))
+        };
+        assert_eq!(
+            run(&request("feetech-sts", true, true))["accepted"],
+            false,
+            "no pending change"
+        );
         params::edit::set_servo_protocol(&path, "dynamixel2", "feetech-sts").unwrap();
-        for p in [request("dynamixel2", false, true), request("dynamixel2", true, false),
-            request("feetech-sts", true, true)] {
+        for p in [
+            request("dynamixel2", false, true),
+            request("dynamixel2", true, false),
+            request("feetech-sts", true, true),
+        ] {
             assert_eq!(run(&p)["accepted"], false);
         }
-        assert_eq!(run(&request("dynamixel2", true, true))["accepted"], false, "no completed relax");
-        state.protocol_restart_relaxed.store(true, Ordering::Release);
+        assert_eq!(
+            run(&request("dynamixel2", true, true))["accepted"],
+            false,
+            "no completed relax"
+        );
+        state
+            .protocol_restart_relaxed
+            .store(true, Ordering::Release);
         state.servo_session_active.store(true, Ordering::Release);
         assert_eq!(run(&request("dynamixel2", true, true))["accepted"], false);
         state.servo_session_active.store(false, Ordering::Release);
         state.moving.store(true, Ordering::Relaxed);
         assert_eq!(run(&request("dynamixel2", true, true))["accepted"], false);
         state.moving.store(false, Ordering::Relaxed);
-        let stale = proto::ServoProtocolParams::Restart { expected: "dynamixel2".into(),
-            instance_id: "stale".into(), confirmed: true, supported: true };
+        let stale = proto::ServoProtocolParams::Restart {
+            expected: "dynamixel2".into(),
+            instance_id: "stale".into(),
+            confirmed: true,
+            supported: true,
+        };
         assert_eq!(run(&stale)["accepted"], false);
         assert!(!called.get());
-        assert_eq!(run(&request("dynamixel2", true, true))["restart_requested"], true);
+        assert_eq!(
+            run(&request("dynamixel2", true, true))["restart_requested"],
+            true
+        );
         assert!(called.get());
-        assert_eq!(state.servo_protocol, params::BusProtocol::FeetechSts, "request does not hot-switch");
+        assert_eq!(
+            state.servo_protocol,
+            params::BusProtocol::FeetechSts,
+            "request does not hot-switch"
+        );
     }
     #[test]
     fn protocol_status_and_save_do_not_change_active_bus() {
@@ -5329,18 +5482,28 @@ mod servo_direction_tests {
         std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
         let state = RobotState::new(&config, &path, false, false);
         let request = |confirmed| proto::ServoProtocolParams::Save {
-            protocol: "dynamixel2".into(), expected: "feetech-sts".into(), confirmed,
+            protocol: "dynamixel2".into(),
+            expected: "feetech-sts".into(),
+            confirmed,
         };
-        assert_eq!(servo_protocol_request(&request(false), &state)["accepted"], false);
+        assert_eq!(
+            servo_protocol_request(&request(false), &state)["accepted"],
+            false
+        );
         let saved = servo_protocol_request(&request(true), &state);
         assert_eq!(saved["accepted"], true);
         assert_eq!(saved["runtime"], "feetech-sts");
         assert_eq!(saved["saved"], "dynamixel2");
         assert_eq!(saved["pending_restart"], true);
-        assert_eq!(servo_protocol_request(&request(true), &state)["accepted"], false);
+        assert_eq!(
+            servo_protocol_request(&request(true), &state)["accepted"],
+            false
+        );
         state.servo_session_active.store(true, Ordering::Release);
         let back = proto::ServoProtocolParams::Save {
-            protocol: "feetech-sts".into(), expected: "dynamixel2".into(), confirmed: true,
+            protocol: "feetech-sts".into(),
+            expected: "dynamixel2".into(),
+            confirmed: true,
         };
         assert_eq!(servo_protocol_request(&back, &state)["accepted"], false);
     }
@@ -5357,7 +5520,10 @@ mod servo_direction_tests {
         state.imu_simulated.store(false, Ordering::Relaxed);
         let expected = params.bus.feetech.directions.clone();
         let mirror = proto::ServoDirectionsParams::MirrorLegs {
-            mirrored: true, expected_mirrored: false, expected: expected.clone(), confirmed: true,
+            mirrored: true,
+            expected_mirrored: false,
+            expected: expected.clone(),
+            confirmed: true,
         };
         assert_eq!(servo_directions_request(&mirror, &state)["accepted"], false);
         let execution = serde_json::from_value(serde_json::json!({
@@ -5367,26 +5533,44 @@ mod servo_direction_tests {
                 "armed": false, "restore_pending": false, "required_p_register": 50,
                 "required_p": 5, "required_d": 0, "required_torque_limit": 1000},
             "battery_raw_v": null, "battery_age_ms": null
-        })).unwrap();
+        }))
+        .unwrap();
         state.execution.store(Some(Arc::new(execution)));
-        assert_eq!(servo_directions_request(&mirror, &state)["accepted"], false,
-            "limp telemetry alone is not a completed relax");
-        state.protocol_restart_relaxed.store(true, Ordering::Release);
+        assert_eq!(
+            servo_directions_request(&mirror, &state)["accepted"],
+            false,
+            "limp telemetry alone is not a completed relax"
+        );
+        state
+            .protocol_restart_relaxed
+            .store(true, Ordering::Release);
         let saved = servo_directions_request(&mirror, &state);
         assert_eq!(saved["accepted"], true);
         assert_eq!(saved["leg_mapping"]["runtime"], false);
         assert_eq!(saved["leg_mapping"]["saved"], true);
         assert_eq!(saved["pending_restart"], true);
         assert!(state.leg_mapping_pending.load(Ordering::Acquire));
-        assert_eq!(servo_directions_request(&mirror, &state)["accepted"], false, "stale toggle cannot silently toggle again");
+        assert_eq!(
+            servo_directions_request(&mirror, &state)["accepted"],
+            false,
+            "stale toggle cannot silently toggle again"
+        );
         let loaded = Params::load(&path, false).unwrap();
         assert!(loaded.bus.feetech.leg_ids_mirrored);
-        assert_eq!(loaded.bus.feetech.directions, expected, "directions stay with physical IDs");
+        assert_eq!(
+            loaded.bus.feetech.directions, expected,
+            "directions stay with physical IDs"
+        );
         let restarted = RobotState::new(&loaded, &path, false, false);
         let status = servo_directions_request(&proto::ServoDirectionsParams::Status {}, &restarted);
         assert_eq!(status["leg_mapping"]["runtime"], true);
         assert_eq!(status["pending_restart"], false);
-        assert!(status["leg_mapping"]["joint_ids"].as_array().unwrap().starts_with(&[serde_json::json!(10), serde_json::json!(11)]));
+        assert!(
+            status["leg_mapping"]["joint_ids"]
+                .as_array()
+                .unwrap()
+                .starts_with(&[serde_json::json!(10), serde_json::json!(11)])
+        );
         assert!(params::edit::set_leg_id_mapping(&path, false, true, &expected).is_ok());
         let restored = Params::load(&path, false).unwrap();
         assert!(!restored.bus.feetech.leg_ids_mirrored);
@@ -6039,11 +6223,18 @@ fn dispatch_with_peer(
     peer: Option<&str>,
 ) -> proto::Response {
     if state.leg_mapping_pending.load(Ordering::Acquire)
-        && (matches!(call, proto::Call::RobotInit
-            | proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true }))
-            || matches!(call, proto::Call::RobotEnable(params) if params.on || params.toggle)) {
-        return proto::Response::ok(Some(id), &proto::IntentResult::refused(
-            "apply saved leg ID mapping by restarting robotd before initializing or driving"));
+        && (matches!(
+            call,
+            proto::Call::RobotInit
+                | proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true })
+        ) || matches!(call, proto::Call::RobotEnable(params) if params.on || params.toggle))
+    {
+        return proto::Response::ok(
+            Some(id),
+            &proto::IntentResult::refused(
+                "apply saved leg ID mapping by restarting robotd before initializing or driving",
+            ),
+        );
     }
     if let proto::Call::RobotDriverSession(params) = call {
         return match driver_session_request(state, intents, peer, *params) {
@@ -6766,16 +6957,23 @@ mod tests {
     #[test]
     fn trial_runtime_readiness_does_not_recheck_fallen() {
         let state = RobotState::new(
-            &Params::default(), Path::new("/test/robotd.toml"), false, false,
+            &Params::default(),
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
         );
         for fallen in [false, true] {
             state.fallen.store(fallen, Ordering::Relaxed);
             assert!(Bringup::Ready.trial_runtime_ready(true));
             assert!(!Bringup::Ready.trial_runtime_ready(false));
             assert!(!Bringup::Limp.trial_runtime_ready(true));
-            assert!(!Bringup::Homing {
-                from: [0.0; NUM_JOINTS], since: Instant::now(),
-            }.trial_runtime_ready(true));
+            assert!(
+                !Bringup::Homing {
+                    from: [0.0; NUM_JOINTS],
+                    since: Instant::now(),
+                }
+                .trial_runtime_ready(true)
+            );
         }
     }
 
@@ -10499,16 +10697,31 @@ mod tests {
         let mut params = fake_params();
         params.policy.enabled = false;
         params.policy.profile = params::PolicyProfile::Hd1910SkillsV1;
-        let state = Arc::new(RobotState::new(&params, Path::new("/test/robotd.toml"), false, false));
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
         let intents = Arc::new(Intents::new());
         let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let io = DroppedReads { inner: FakeIo::at(DEFAULT_POSITION), remaining: remaining.clone() };
+        let io = DroppedReads {
+            inner: FakeIo::at(DEFAULT_POSITION),
+            remaining: remaining.clone(),
+        };
         let loop_state = state.clone();
         let loop_intents = intents.clone();
         let task = tokio::spawn(async move {
-            control_loop(io, loop_state, loop_intents, params,
-                PathBuf::from("/nonexistent/robotd.toml"), Duration::from_millis(5),
-                noop_poweroff()).await;
+            control_loop(
+                io,
+                loop_state,
+                loop_intents,
+                params,
+                PathBuf::from("/nonexistent/robotd.toml"),
+                Duration::from_millis(5),
+                noop_poweroff(),
+            )
+            .await;
         });
         let result = tokio::time::timeout(Duration::from_secs(6), async {
             while state.ticks.load(Ordering::Relaxed) < 3 {
@@ -10522,19 +10735,26 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(state.health().execution.unwrap().fault.is_none());
-            assert!(!intents.enabled(), "feedback recovery must not enable policy");
+            assert!(
+                !intents.enabled(),
+                "feedback recovery must not enable policy"
+            );
             intents.set_enabled(true);
             remaining.store(10, Ordering::Relaxed);
             while remaining.load(Ordering::Relaxed) != 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
-            assert!(intents.enabled(), "read outages must pause, not revoke intent");
+            assert!(
+                intents.enabled(),
+                "read outages must pause, not revoke intent"
+            );
             assert!(state.health().execution.unwrap().fault.is_none());
             intents.set_enabled(false);
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(!intents.enabled(), "recovery must respect explicit stop");
-        }).await;
+        })
+        .await;
         state.shutdown.store(true, Ordering::Relaxed);
         task.await.unwrap();
         result.unwrap();
@@ -10583,9 +10803,14 @@ mod tests {
             }
             assert!(!intents.enabled());
             let execution = state.health().execution.unwrap();
-            assert_eq!(execution.profile, if profile == params::PolicyProfile::Hd1910SkillsV1 {
-                "hd1910-skills-v1"
-            } else { "hd1910-walk-v2" });
+            assert_eq!(
+                execution.profile,
+                if profile == params::PolicyProfile::Hd1910SkillsV1 {
+                    "hd1910-skills-v1"
+                } else {
+                    "hd1910-walk-v2"
+                }
+            );
             assert_eq!(execution.state, "holding");
             assert!(!execution.policy_enabled);
             // A maintenance lease may move joints; ending it must not reuse an old home.

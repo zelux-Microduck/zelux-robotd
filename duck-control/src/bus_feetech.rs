@@ -1291,12 +1291,19 @@ mod tests {
         assert_eq!(unique, original);
         for logical in 0..NUM_JOINTS {
             let id = mirrored.joint_ids[logical];
-            let physical = JOINT_IDS.iter().position(|&candidate| candidate == id).unwrap();
+            let physical = JOINT_IDS
+                .iter()
+                .position(|&candidate| candidate == id)
+                .unwrap();
             assert_eq!(mirrored.directions[logical], normal.directions[physical]);
             // The write and read sides must be inverses on the same physical servo.
             let target = crate::model::DEFAULT_POSITION[logical];
             let raw = rad_to_raw(target, mirrored.directions[logical]);
-            let feedback = decode_block(&block(raw, 0, 80, 30, 0), mirrored.directions[logical], 50.0);
+            let feedback = decode_block(
+                &block(raw, 0, 80, 30, 0),
+                mirrored.directions[logical],
+                50.0,
+            );
             assert!((feedback.position - target).abs() <= std::f64::consts::TAU / 4096.0);
         }
         assert_eq!(normal.clone().with_leg_mapping(false), normal);

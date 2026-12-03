@@ -731,10 +731,19 @@ mod tests {
 
     impl Saturating for std::sync::atomic::AtomicU32 {
         fn fetch_saturating_sub(&self) -> bool {
-            self.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .is_ok_and(|previous| previous > 0)
+            let mut current = self.load(Ordering::SeqCst);
+            while current != 0 {
+                match self.compare_exchange_weak(
+                    current,
+                    current - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return true,
+                    Err(observed) => current = observed,
+                }
+            }
+            false
         }
     }
 
