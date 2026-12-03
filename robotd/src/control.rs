@@ -815,8 +815,10 @@ mod tests {
     #[test]
     fn hd1910_trial_preserves_twist_inside_training_range() {
         for twist in [[0.35, -0.2, 0.8], [-0.4, 0.3, -1.0], [0.0; 3]] {
-            let mut command = Command::default();
-            command.twist = twist;
+            let command = Command {
+                twist,
+                ..Command::default()
+            };
             assert_eq!(hd1910_trial_command(command).twist, twist);
         }
     }
