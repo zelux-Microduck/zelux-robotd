@@ -17,7 +17,16 @@ export CARGO_TARGET_DIR="$repo/target"
 mkdir -p target/imu-validation
 evidence="$(mktemp -d target/imu-validation/run-XXXXXXXX)"
 exec > >(tee "$evidence/run.log") 2>&1
-trap 'status=$?; printf "exit_code=%s\n" "$status" > "$evidence/result.txt"; if ((status == 0)); then printf "PASS: host checks only; hardware not tested. Evidence: %s\n" "$evidence"; else printf "FAIL: host gate incomplete (exit %s). Evidence: %s\n" "$status" "$evidence"; fi' EXIT
+on_exit() {
+    local status=$?
+    printf "exit_code=%s\n" "$status" > "$evidence/result.txt"
+    if ((status == 0)); then
+        printf "PASS: host checks only; hardware not tested. Evidence: %s\n" "$evidence"
+    else
+        printf "FAIL: host gate incomplete (exit %s). Evidence: %s\n" "$status" "$evidence"
+    fi
+}
+trap on_exit EXIT
 printf 'Host-only IMU validation. Evidence: %s\n' "$evidence"
 date -u '+%Y-%m-%dT%H:%M:%SZ' > "$evidence/started-at.txt"
 git rev-parse HEAD > "$evidence/base-commit.txt"
