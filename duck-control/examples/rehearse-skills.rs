@@ -21,7 +21,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             params: SkillOverrides {
                 action_scale: Some(1.0),
                 gain_ratio: Some(1.0),
-                ..Default::default()
             },
             ..Default::default()
         })
