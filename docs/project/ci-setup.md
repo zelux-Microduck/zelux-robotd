@@ -101,13 +101,13 @@ gh secret set MINISIGN_PASSWORD --env release
 
 The second prompts, so the passphrase never lands in shell history or a transcript.
 
-**Secrets** (encrypted, not readable back). Current state:
+**Secrets** (encrypted, not readable back). GitHub state checked 2026-12-03:
 
 | name | scope | value | set |
 |---|---|---|---|
-| `MINISIGN_SECRET_KEY` | `release` env | `~/.duck-keys/release-1.key`, both lines | ✅ |
-| `MINISIGN_PASSWORD` | `release` env | the passphrase for `release-1` | ✅ |
-| `MINISIGN_DEV_SECRET_KEY` | **repo** | `~/.duck-keys/team.dev.key` | ✅ |
+| `MINISIGN_SECRET_KEY` | `release` env | existing `release-1` private key, both lines | ❌ — release environment and secret are not configured |
+| `MINISIGN_PASSWORD` | `release` env | passphrase for `release-1` | ❌ — release environment and secret are not configured |
+| `MINISIGN_DEV_SECRET_KEY` | **repo** | unencrypted `team.dev` private key | ❌ — dev signing workflow currently fails without it |
 
 `MINISIGN_DEV_SECRET_KEY` is repo-scoped on purpose: every branch push signs with it, so
 gating it behind an environment would mean the dev workflow declaring one meant for
@@ -119,7 +119,7 @@ for a release key.
 
 | name | value |
 |---|---|
-| `MINISIGN_PUBLIC_KEY` | the key line of `~/.duck-keys/release-1.pub` |
+| `MINISIGN_PUBLIC_KEY` | the key line of `release-1.pub` | ✅ — configured as a repository variable on 2026-12-03 |
 
 The public key is used by `release.yml` to verify a release through the robot's own code
 path before publishing it. Keeping it as a *variable* rather than a secret is
