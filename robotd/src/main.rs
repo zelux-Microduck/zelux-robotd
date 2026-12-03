@@ -553,22 +553,21 @@ struct ServoConnectionGuard {
 
 impl Drop for ServoConnectionGuard {
     fn drop(&mut self) {
-        if let Ok(mut lease) = self.state.servo_session.lock() {
-            if lease
+        if let Ok(mut lease) = self.state.servo_session.lock()
+            && lease
                 .as_ref()
                 .is_some_and(|active| active.peer == self.peer)
+        {
+            *lease = None;
+            self.state
+                .servo_session_active
+                .store(false, Ordering::Release);
+            if self
+                .state
+                .servo_maintenance_torque_off
+                .swap(false, Ordering::AcqRel)
             {
-                *lease = None;
-                self.state
-                    .servo_session_active
-                    .store(false, Ordering::Release);
-                if self
-                    .state
-                    .servo_maintenance_torque_off
-                    .swap(false, Ordering::AcqRel)
-                {
-                    self.intents.request_relax();
-                }
+                self.intents.request_relax();
             }
         }
         if let Ok(mut lease) = self.state.driver_session.lock() {
@@ -3136,26 +3135,25 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
-        if trial && let Bringup::Homing { since, .. } = bringup {
-            if tick_start.duration_since(since) >= HOME_RAMP {
-                if fresh.as_ref().is_some_and(trial_safety::home_measured) && safety.imu_ready() {
-                    trial_home_samples += 1;
-                } else {
-                    trial_home_samples = 0;
-                }
-                if tick_start.duration_since(since) > Duration::from_secs(8)
-                    && trial_home_samples < 3
-                {
-                    hold = coast.known_positions(hold);
-                    bringup = Bringup::Limp;
-                    trial_homed = false;
-                    // The confirmation window is over. Do not keep the joints energized in an
-                    // unconfirmed pose, and do not leave the prior hold target pulling them away
-                    // from home. The power request is handled by the control loop next tick.
-                    intents.request_relax();
-                    trial_fault =
-                        Some("home feedback confirmation timed out; re-initialize required".into());
-                }
+        if trial
+            && let Bringup::Homing { since, .. } = bringup
+            && tick_start.duration_since(since) >= HOME_RAMP
+        {
+            if fresh.as_ref().is_some_and(trial_safety::home_measured) && safety.imu_ready() {
+                trial_home_samples += 1;
+            } else {
+                trial_home_samples = 0;
+            }
+            if tick_start.duration_since(since) > Duration::from_secs(8) && trial_home_samples < 3 {
+                hold = coast.known_positions(hold);
+                bringup = Bringup::Limp;
+                trial_homed = false;
+                // The confirmation window is over. Do not keep the joints energized in an
+                // unconfirmed pose, and do not leave the prior hold target pulling them away
+                // from home. The power request is handled by the control loop next tick.
+                intents.request_relax();
+                trial_fault =
+                    Some("home feedback confirmation timed out; re-initialize required".into());
             }
         }
         // The ramp finishing is what makes the policy eligible to drive.
