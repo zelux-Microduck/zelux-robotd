@@ -56,7 +56,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn sample_ready(frame: Result<Frame>) -> bool {
-        let mut imu = ImuDxl::new([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100)).unwrap();
+        let mut imu =
+            ImuDxl::new([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100), 1.0 / 16.4).unwrap();
         let now = Instant::now();
         imu.observe(frame, now);
         imu.sample(now).ready
@@ -89,7 +90,8 @@ mod tests {
     #[test]
     fn feetech_fault_invalidates_ready_and_duplicate_cannot_recover_it() {
         let now = Instant::now();
-        let mut imu = ImuDxl::new([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100)).unwrap();
+        let mut imu =
+            ImuDxl::new([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100), 1.0 / 16.4).unwrap();
         imu.observe(feetech(|_, _, _| Ok(vec![vec![0; 15]])), now);
         assert!(imu.sample(now).ready);
         imu.observe(
@@ -196,7 +198,8 @@ mod tests {
     #[test]
     fn serial_transaction_time_is_part_of_sample_age() {
         let started = Instant::now();
-        let mut imu = ImuDxl::new([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100)).unwrap();
+        let mut imu =
+            ImuDxl::new([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100), 1.0 / 16.4).unwrap();
         imu.observe(feetech(|_, _, _| Ok(vec![vec![0; 15]])), started);
         assert!(!imu.sample(started + Duration::from_millis(100)).ready);
     }

@@ -40,8 +40,8 @@ port = "/dev/ttyS2"
 # Current qingmu-a1 uses [bus] protocol = "feetech-sts" and fixed vertical mounting.
 # model = "qingmu-a1"
 # No mount_wxyz is needed with this model. A conflicting explicit rotation is refused.
-# qingmu-b1's horizontal mounting is recorded, but its wire driver is not verified:
-# selecting model = "qingmu-b1" is refused before the bus opens.
+# qingmu-b1 shares the same protocol and ID 200; select it instead of a1 when
+# mounted horizontally with sensor X back, Y right, Z up. Only one IMU is used.
 # Legacy custom IMU-DXL without model still requires measured mount_wxyz.
 # Do not reuse identity for qingmu-a1; its board axes do NOT match body axes.
 # Uses the [bus] protocol and existing serial controller; do not run an Agent

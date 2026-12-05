@@ -1348,6 +1348,8 @@ fn spawn_control_thread(
                     return;
                 }
             };
+            let gyro_degrees_per_count = params.bus.imu.model
+                .unwrap_or(params::ImuModel::QingmuA1).gyro_degrees_per_count();
             if params.bus.imu.source == params::ImuSourceKind::ImuDxl {
                 let mount = match params.bus.imu.resolve_mount(params.bus.protocol) {
                     Ok(mount) => mount,
@@ -1359,6 +1361,7 @@ fn spawn_control_thread(
                 if let Err(error) = duck_control::imu_dxl::ImuDxl::new(
                     mount,
                     Duration::from_millis(params.bus.imu.max_age_ms),
+                    gyro_degrees_per_count,
                 ) {
                     tracing::error!(%error, "invalid IMU-DXL configuration; bus remains unopened");
                     return;
@@ -1378,7 +1381,7 @@ fn spawn_control_thread(
                                 return;
                             }
                         };
-                        if let Err(error) = io.enable_imu_dxl(mount, Duration::from_millis(params.bus.imu.max_age_ms)) {
+                        if let Err(error) = io.enable_imu_dxl(mount, Duration::from_millis(params.bus.imu.max_age_ms), gyro_degrees_per_count) {
                             tracing::error!(%error, "invalid IMU-DXL configuration; no control loop");
                             return;
                         }
@@ -1386,6 +1389,7 @@ fn spawn_control_thread(
                             driver = duck_control::imu_dxl::DRIVER_ID,
                             model = params.bus.imu.model.map_or("legacy-explicit", |m| m.id()),
                             mount_profile = params.bus.imu.model.map_or("legacy-explicit", |m| m.mount_profile()),
+                            gyro_degrees_per_count,
                             ?mount,
                             "IMU-DXL uses sole motor-bus controller"
                         );
@@ -5139,7 +5143,7 @@ fn servo_protocol_request_with_restart(
                     {"value": "dynamixel2", "label": "Dynamixel Protocol 2.0"}],
         "maintenance_supported": state.servo_protocol == params::BusProtocol::FeetechSts,
         "requires_feetech": parsed.policy.profile.is_hd1910()
-            || parsed.bus.imu.model == Some(params::ImuModel::QingmuA1),
+            || parsed.bus.imu.model.is_some(),
         "note": "仅保存；不在线切换、不自动重启、不写舵机寄存器。Dynamixel 寄存器维护尚不受 Studio 适配器支持。"})
 }
 
@@ -5668,7 +5672,11 @@ fn restart_imu_request(p: &proto::ImuRestartParams, state: &RobotState) -> serde
         return refused("there are no pending IMU settings to apply".into());
     }
     if params.bus.imu.source != params::ImuSourceKind::ImuDxl
-        || params.bus.imu.model != Some(params::ImuModel::QingmuA1)
+        || !params
+            .bus
+            .imu
+            .model
+            .is_some_and(|model| model.calibration_supported())
         || params.bus.imu.resolve_mount(params.bus.protocol).is_err()
     {
         return refused("the selected IMU model is not verified and compatible".into());

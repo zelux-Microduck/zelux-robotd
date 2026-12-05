@@ -118,8 +118,13 @@ pub struct DynamixelIo {
 
 impl DynamixelIo {
     /// Model selection never changes port ownership. Do not mix the legacy decoder.
-    pub fn enable_imu_dxl(&mut self, mount: [f64; 4], max_age: Duration) -> Result<()> {
-        let adapter = ImuDxl::new(mount, max_age)?;
+    pub fn enable_imu_dxl(
+        &mut self,
+        mount: [f64; 4],
+        max_age: Duration,
+        gyro_degrees_per_count: f64,
+    ) -> Result<()> {
+        let adapter = ImuDxl::new(mount, max_age, gyro_degrees_per_count)?;
         self.embedded_imu = false;
         self.ids = dynamixel_read_ids(false);
         self.imu_dxl = Some(adapter);

@@ -10,6 +10,14 @@ pub enum ImuModel {
 }
 
 impl ImuModel {
+    /// Degrees/second per signed raw count; mounting is an independent transform.
+    pub const fn gyro_degrees_per_count(self) -> f64 {
+        match self {
+            Self::QingmuA1 => 1.0 / 16.4,
+            Self::QingmuB1 => 0.0175,
+        }
+    }
+
     pub const fn id(self) -> &'static str {
         match self {
             Self::QingmuA1 => "qingmu-a1",
@@ -27,11 +35,11 @@ impl ImuModel {
 
     /// Whether this model's validated driver/parameter path supports body-alignment calibration.
     pub const fn calibration_supported(self) -> bool {
-        matches!(self, Self::QingmuA1)
+        matches!(self, Self::QingmuA1 | Self::QingmuB1)
     }
 
     /// Sensor-to-body WXYZ, body axes forward/left/up. q and -q are equivalent.
-    /// B1's known mounting does NOT establish wire-driver support.
+    /// A1 and B1 share the bus protocol but have different physical mounting.
     pub const fn mount_wxyz(self) -> [f64; 4] {
         match self {
             // Sensor +X down, +Y right, +Z back: body = [-sz, -sy, -sx].
@@ -58,6 +66,12 @@ mod tests {
             model: Some(ImuModel::QingmuA1),
             ..BusImu::default()
         }
+    }
+
+    #[test]
+    fn models_have_independent_gyro_scales() {
+        assert_eq!(ImuModel::QingmuA1.gyro_degrees_per_count(), 1.0 / 16.4);
+        assert_eq!(ImuModel::QingmuB1.gyro_degrees_per_count(), 0.0175);
     }
 
     #[test]
@@ -132,17 +146,18 @@ mod tests {
     }
 
     #[test]
-    fn b1_is_known_but_cannot_activate_unverified_wire_driver() {
+    fn b1_uses_shared_feetech_driver_with_fixed_horizontal_mount() {
         let mut imu = a1();
         imu.model = Some(ImuModel::QingmuB1);
         imu.mount_wxyz = Some(ImuModel::QingmuB1.mount_wxyz());
-        for protocol in [BusProtocol::FeetechSts, BusProtocol::Dynamixel2] {
-            assert!(
-                imu.resolve_mount(protocol)
-                    .unwrap_err()
-                    .contains("not verified")
-            );
-        }
+        assert_eq!(
+            imu.resolve_mount(BusProtocol::FeetechSts).unwrap(),
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        assert!(imu.resolve_mount(BusProtocol::Dynamixel2).is_err());
+        imu.mount_wxyz = Some([1.0, 0.0, 0.0, 0.0]);
+        assert!(imu.resolve_mount(BusProtocol::FeetechSts).is_err());
+        assert!(ImuModel::QingmuB1.calibration_supported());
     }
 
     #[test]
@@ -192,8 +207,12 @@ mod tests {
         let valid = "[bus]\nprotocol = \"feetech-sts\"\n[bus.imu]\nsource = \"imu-dxl\"\nmodel = \"qingmu-a1\"\n";
         std::fs::write(&path, valid).unwrap();
         assert!(Params::load(&path, true).is_ok());
+        std::fs::write(&path, valid.replace("qingmu-a1", "qingmu-b1")).unwrap();
+        assert!(Params::load(&path, true).is_ok());
         for invalid in [
-            valid.replace("qingmu-a1", "qingmu-b1"),
+            valid
+                .replace("qingmu-a1", "qingmu-b1")
+                .replace("feetech-sts", "dynamixel2"),
             valid.replace("feetech-sts", "dynamixel2"),
             valid.replace("imu-dxl", "ipc"),
             format!("{valid}mount_wxyz = [1.0, 0.0, 0.0, 0.0]\n"),

@@ -210,8 +210,13 @@ pub struct FeetechIo {
 
 impl FeetechIo {
     /// Reuses this controller; never opens a second handle to the shared bus.
-    pub fn enable_imu_dxl(&mut self, mount: [f64; 4], max_age: Duration) -> Result<()> {
-        self.imu_dxl = Some(ImuDxl::new(mount, max_age)?);
+    pub fn enable_imu_dxl(
+        &mut self,
+        mount: [f64; 4],
+        max_age: Duration,
+        gyro_degrees_per_count: f64,
+    ) -> Result<()> {
+        self.imu_dxl = Some(ImuDxl::new(mount, max_age, gyro_degrees_per_count)?);
         Ok(())
     }
 

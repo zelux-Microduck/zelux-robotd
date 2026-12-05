@@ -15,8 +15,6 @@ max_age_ms = 123
     std::fs::write(&file, original).unwrap();
     let params = Params::load(&file, true).unwrap();
     let revision = imu_management::revision(params.bus.protocol, &params.bus.imu);
-    assert!(edit::select_imu_model(&file, ImuModel::QingmuB1, &revision).is_err());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     edit::select_imu_model(&file, ImuModel::QingmuA1, &revision).unwrap();
     let selected = Params::load(&file, true).unwrap();
     assert_eq!(selected.bus.protocol, BusProtocol::FeetechSts);
@@ -87,13 +85,33 @@ fn calibration_write_is_revision_guarded_and_model_selection_clears_it() {
 
     let calibrated = Params::load(&file, true).unwrap();
     let revision = imu_management::revision(calibrated.bus.protocol, &calibrated.bus.imu);
-    edit::select_imu_model(&file, ImuModel::QingmuB1, &revision).unwrap_err();
+    edit::select_imu_model(&file, ImuModel::QingmuB1, &revision).unwrap();
     assert_eq!(
         Params::load(&file, true)
             .unwrap()
             .bus
             .imu
             .mount_correction_wxyz,
-        Some(correction)
+        None
+    );
+    let b1 = Params::load(&file, true).unwrap();
+    assert_eq!(b1.bus.imu.model, Some(ImuModel::QingmuB1));
+    assert_eq!(
+        b1.bus.imu.resolve_mount(b1.bus.protocol).unwrap(),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+    let revision = imu_management::revision(b1.bus.protocol, &b1.bus.imu);
+    edit::set_imu_mount_correction(&file, correction, &revision).unwrap();
+    let b1 = Params::load(&file, true).unwrap();
+    assert_eq!(b1.bus.imu.mount_correction_wxyz, Some(correction));
+    let revision = imu_management::revision(b1.bus.protocol, &b1.bus.imu);
+    edit::select_imu_model(&file, ImuModel::QingmuA1, &revision).unwrap();
+    assert!(
+        Params::load(&file, true)
+            .unwrap()
+            .bus
+            .imu
+            .mount_correction_wxyz
+            .is_none()
     );
 }

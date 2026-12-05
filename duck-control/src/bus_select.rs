@@ -75,8 +75,13 @@ impl AnyBus {
         })
     }
 
-    pub fn enable_imu_dxl(&mut self, mount: [f64; 4], max_age: Duration) -> Result<()> {
-        each!(self, io => io.enable_imu_dxl(mount, max_age))
+    pub fn enable_imu_dxl(
+        &mut self,
+        mount: [f64; 4],
+        max_age: Duration,
+        gyro_degrees_per_count: f64,
+    ) -> Result<()> {
+        each!(self, io => io.enable_imu_dxl(mount, max_age, gyro_degrees_per_count))
     }
 
     pub fn protocol_name(&self) -> &'static str {

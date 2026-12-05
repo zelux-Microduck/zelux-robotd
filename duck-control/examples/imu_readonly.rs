@@ -28,7 +28,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::json!({"servo_id":id,"torque_enable":0}));
     }
     let mount = robotd_params::ImuModel::QingmuA1.mount_wxyz();
-    let mut imu = ImuDxl::new(mount, Duration::from_millis(100))?;
+    // This bench example intentionally retains its existing A1-only setup.
+    let mut imu = ImuDxl::new(
+        mount,
+        Duration::from_millis(100),
+        robotd_params::ImuModel::QingmuA1.gyro_degrees_per_count(),
+    )?;
     let start = Instant::now();
     let count = if mixed { 1500 } else { 200 };
     let period = Duration::from_millis(if mixed { 20 } else { 50 });

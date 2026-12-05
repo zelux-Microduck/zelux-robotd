@@ -1857,8 +1857,8 @@ impl Default for BusImu {
 }
 
 impl BusImu {
-    /// Resolve before opening the bus. Unknown models fail serde; B1 is known but
-    /// intentionally blocked until its wire protocol and decoder are verified.
+    /// Resolve before opening the bus. A1 and B1 share the ID-200 frame layout;
+    /// each model defines its own sensor-to-body mounting and gyro count scale.
     pub fn resolve_mount(&self, protocol: BusProtocol) -> Result<[f64; 4], &'static str> {
         if self.source != ImuSourceKind::ImuDxl {
             return Err("model mounting requires bus.imu.source = imu-dxl");
@@ -1874,7 +1874,10 @@ impl BusImu {
                 Some(ImuModel::QingmuA1.mount_wxyz())
             }
             Some(ImuModel::QingmuB1) => {
-                return Err("qingmu-b1 mounting is known but its wire driver is not verified");
+                if protocol != BusProtocol::FeetechSts {
+                    return Err("qingmu-b1 currently requires bus.protocol = feetech-sts");
+                }
+                Some(ImuModel::QingmuB1.mount_wxyz())
             }
             None => None,
         };

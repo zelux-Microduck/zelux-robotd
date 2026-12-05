@@ -54,6 +54,7 @@ impl Frame {
 /// this layout and can only establish successful-read freshness, not detect frozen fusion.
 pub struct ImuDxl {
     mount: [f64; 4],
+    gyro_degrees_per_count: f64,
     max_age: Duration,
     last_sequence: Option<u8>,
     last_advance: Option<Instant>,
@@ -61,15 +62,21 @@ pub struct ImuDxl {
 }
 
 impl ImuDxl {
-    pub fn new(mount: [f64; 4], max_age: Duration) -> Result<Self> {
+    pub fn new(mount: [f64; 4], max_age: Duration, gyro_degrees_per_count: f64) -> Result<Self> {
         let norm = mount.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if !norm.is_finite() || norm < 1e-6 || max_age.is_zero() {
+        if !norm.is_finite()
+            || norm < 1e-6
+            || max_age.is_zero()
+            || !gyro_degrees_per_count.is_finite()
+            || gyro_degrees_per_count <= 0.0
+        {
             return Err(IoError::Bus(
-                "IMU-DXL: invalid mounting quaternion or zero max_age".into(),
+                "IMU-DXL: invalid mounting quaternion, gyro scale or zero max_age".into(),
             ));
         }
         Ok(Self {
             mount: mount.map(|x| x / norm),
+            gyro_degrees_per_count,
             max_age,
             last_sequence: None,
             last_advance: None,
@@ -97,7 +104,7 @@ impl ImuDxl {
         if frame.status & 1 != 0 {
             return Err(IoError::Bus("IMU-DXL: fusion not ready".into()));
         }
-        let data = decode(&frame.core, self.mount)?;
+        let data = decode(&frame.core, self.mount, self.gyro_degrees_per_count)?;
         if let Some(sequence) = frame.sequence {
             if self.last_sequence == Some(sequence) {
                 if self
@@ -129,10 +136,13 @@ impl ImuDxl {
     }
 }
 
-fn decode(core: &[u8; 12], mount: [f64; 4]) -> Result<ImuData> {
+fn decode(core: &[u8; 12], mount: [f64; 4], gyro_degrees_per_count: f64) -> Result<ImuData> {
     let gyro = std::array::from_fn(|axis| {
         let i = axis * 2;
-        i16::from_le_bytes([core[i], core[i + 1]]) as f64 / 16.4 * std::f64::consts::PI / 180.0
+        i16::from_le_bytes([core[i], core[i + 1]]) as f64
+            * gyro_degrees_per_count
+            * std::f64::consts::PI
+            / 180.0
     });
     let xyz: [f64; 3] = std::array::from_fn(|axis| {
         let i = 6 + axis * 2;
@@ -177,9 +187,13 @@ mod tests {
                 for sign in [-1i16, 1] {
                     let mut core = [0; 12];
                     core[axis * 2..axis * 2 + 2].copy_from_slice(&(sign * 164).to_le_bytes());
-                    let data = decode(&core, model.mount_wxyz()).unwrap();
+                    let scale = model.gyro_degrees_per_count();
+                    let data = decode(&core, model.mount_wxyz(), scale).unwrap();
                     for (got, want) in data.gyro.into_iter().zip(expected) {
-                        assert!((got - want * f64::from(sign) * 10f64.to_radians()).abs() < 1e-10);
+                        assert!(
+                            (got - want * f64::from(sign) * (164.0 * scale).to_radians()).abs()
+                                < 1e-10
+                        );
                     }
                 }
             }
@@ -194,7 +208,7 @@ mod tests {
             (ImuModel::QingmuB1, [0.0, 0.0, -1.0]),
         ] {
             let mount = model.mount_wxyz();
-            let data = decode(&[0; 12], mount).unwrap();
+            let data = decode(&[0; 12], mount, model.gyro_degrees_per_count()).unwrap();
             let expected_quat = [mount[0], -mount[1], -mount[2], -mount[3]];
             let dot = data
                 .quat
@@ -217,7 +231,12 @@ mod tests {
         for (axis, bits) in [0xb800u16, 0xb800, 0x3800].into_iter().enumerate() {
             core[6 + axis * 2..8 + axis * 2].copy_from_slice(&bits.to_le_bytes());
         }
-        let data = decode(&core, robotd_params::ImuModel::QingmuA1.mount_wxyz()).unwrap();
+        let data = decode(
+            &core,
+            robotd_params::ImuModel::QingmuA1.mount_wxyz(),
+            1.0 / 16.4,
+        )
+        .unwrap();
         let q = std::f64::consts::FRAC_1_SQRT_2;
         let expected = [q, q, 0.0, 0.0];
         let dot = data
@@ -245,7 +264,7 @@ mod tests {
             for (axis, bits) in xyz.into_iter().enumerate() {
                 core[6 + axis * 2..8 + axis * 2].copy_from_slice(&bits.to_le_bytes());
             }
-            let data = decode(&core, model.mount_wxyz()).unwrap();
+            let data = decode(&core, model.mount_wxyz(), model.gyro_degrees_per_count()).unwrap();
             assert!(data.quat[0].abs() > 0.999);
             for (got, want) in data.gravity.into_iter().zip([0.0, 0.0, -1.0]) {
                 assert!((got - want).abs() < 0.05);
@@ -254,7 +273,7 @@ mod tests {
     }
 
     fn adapter() -> ImuDxl {
-        ImuDxl::new(IDENTITY, Duration::from_millis(100)).unwrap()
+        ImuDxl::new(IDENTITY, Duration::from_millis(100), 1.0 / 16.4).unwrap()
     }
     fn frame(seq: u8) -> Frame {
         let mut block = [0; 15];
@@ -276,9 +295,53 @@ mod tests {
         let mut core = [0; 12];
         core[..2].copy_from_slice(&164i16.to_le_bytes());
         core[2..4].copy_from_slice(&(-164i16).to_le_bytes());
-        let data = decode(&core, IDENTITY).unwrap();
+        let data = decode(&core, IDENTITY, 1.0 / 16.4).unwrap();
         assert!((data.gyro[0] - 10f64.to_radians()).abs() < 1e-10);
         assert!((data.gyro[1] + 10f64.to_radians()).abs() < 1e-10);
+    }
+
+    #[test]
+    fn b1_observed_frames_use_00175_degrees_per_count_on_all_signed_axes() {
+        use robotd_params::ImuModel;
+        let model = ImuModel::QingmuB1;
+        for raw in [0i16, 1, -1, 1000, -1000, i16::MIN, i16::MAX] {
+            let now = Instant::now();
+            let mut imu = ImuDxl::new(
+                model.mount_wxyz(),
+                Duration::from_millis(100),
+                model.gyro_degrees_per_count(),
+            )
+            .unwrap();
+            let mut block = [0u8; 15];
+            for axis in 0..3 {
+                block[axis * 2..axis * 2 + 2].copy_from_slice(&raw.to_le_bytes());
+            }
+            imu.observe(Frame::feetech(&block), now);
+            let sample = imu.sample(now);
+            assert!(sample.ready);
+            let expected = f64::from(raw) * 0.0175 * std::f64::consts::PI / 180.0;
+            for (got, want) in sample
+                .data
+                .gyro
+                .into_iter()
+                .zip([-expected, -expected, expected])
+            {
+                assert!((got - want).abs() < 1e-10, "raw={raw}: {got} != {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn model_scale_changes_gyro_only_not_orientation_or_gravity() {
+        use robotd_params::ImuModel;
+        let mut core = [0u8; 12];
+        core[..2].copy_from_slice(&1000i16.to_le_bytes());
+        let a1 = decode(&core, IDENTITY, ImuModel::QingmuA1.gyro_degrees_per_count()).unwrap();
+        let b1 = decode(&core, IDENTITY, ImuModel::QingmuB1.gyro_degrees_per_count()).unwrap();
+        assert!((a1.gyro[0] - (1000.0f64 / 16.4).to_radians()).abs() < 1e-10);
+        assert!((b1.gyro[0] - 17.5f64.to_radians()).abs() < 1e-10);
+        assert_eq!(a1.quat, b1.quat);
+        assert_eq!(a1.gravity, b1.gravity);
     }
     #[test]
     fn counter_wrap_is_fresh_but_identical_counter_expires() {
@@ -314,7 +377,7 @@ mod tests {
         for bits in [0x7e00u16, 0x7c00, 0x4000] {
             let mut core = [0; 12];
             core[6..8].copy_from_slice(&bits.to_le_bytes());
-            assert!(decode(&core, IDENTITY).is_err());
+            assert!(decode(&core, IDENTITY, 1.0 / 16.4).is_err());
         }
     }
     #[test]
@@ -330,7 +393,8 @@ mod tests {
     #[test]
     fn mounting_transforms_vectors_and_orientation_together() {
         let q = std::f64::consts::FRAC_1_SQRT_2;
-        let mut imu = ImuDxl::new([q, 0.0, q, 0.0], Duration::from_millis(100)).unwrap();
+        let mut imu =
+            ImuDxl::new([q, 0.0, q, 0.0], Duration::from_millis(100), 1.0 / 16.4).unwrap();
         let mut block = [0; 15];
         block[..2].copy_from_slice(&164i16.to_le_bytes());
         let now = Instant::now();
@@ -356,17 +420,20 @@ mod tests {
     fn quantized_unit_sphere_is_normalised_but_large_norm_is_rejected() {
         let mut core = [0; 12];
         core[6..8].copy_from_slice(&0x3c01u16.to_le_bytes());
-        let data = decode(&core, IDENTITY).unwrap();
+        let data = decode(&core, IDENTITY, 1.0 / 16.4).unwrap();
         let norm = data.quat.iter().map(|x| x * x).sum::<f64>();
         assert!((norm - 1.0).abs() < 1e-10);
         core[8..10].copy_from_slice(&0x3c00u16.to_le_bytes());
-        assert!(decode(&core, IDENTITY).is_err());
+        assert!(decode(&core, IDENTITY, 1.0 / 16.4).is_err());
     }
 
     #[test]
     fn invalid_configuration_is_rejected() {
-        assert!(ImuDxl::new([0.0; 4], Duration::from_millis(100)).is_err());
-        assert!(ImuDxl::new([f64::NAN; 4], Duration::from_millis(100)).is_err());
-        assert!(ImuDxl::new(IDENTITY, Duration::ZERO).is_err());
+        assert!(ImuDxl::new([0.0; 4], Duration::from_millis(100), 1.0 / 16.4).is_err());
+        assert!(ImuDxl::new([f64::NAN; 4], Duration::from_millis(100), 1.0 / 16.4).is_err());
+        assert!(ImuDxl::new(IDENTITY, Duration::ZERO, 1.0 / 16.4).is_err());
+        for scale in [0.0, -0.0175, f64::NAN, f64::INFINITY] {
+            assert!(ImuDxl::new(IDENTITY, Duration::from_millis(100), scale).is_err());
+        }
     }
 }
