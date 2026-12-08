@@ -62,19 +62,43 @@ fn encode_studio_offset(offset: i16) -> Result<u16> {
     Ok(offset.unsigned_abs() | if offset < 0 { 0x8000 } else { 0 })
 }
 
-/// present = (encoder - offset) mod 4096. No software model direction here.
+/// Offset is physical single-turn even when register 56 preserves the full signed count.
 fn studio_center_offset(offset: i16, position: u16) -> Result<i16> {
     encode_studio_offset(offset)?;
-    if position > 4095 {
-        return Err(IoError::Bus("invalid STS center position".into()));
-    }
-    let result = (i32::from(offset) + i32::from(position) - 2048 + 2048).rem_euclid(4096) - 2048;
+    let result = (i32::from(offset) + sign_magnitude(position)).rem_euclid(4096) - 2048;
     if result == -2048 {
         return Err(IoError::Bus(
             "unrepresentable STS half-turn center offset".into(),
         ));
     }
     Ok(result as i16)
+}
+
+/// Every center needs single-turn control; only the extended path uses the HLS instruction.
+fn validate_studio_center_profile(id: u8, registers: &[u8], extended: bool) -> Result<()> {
+    if registers.len() != 34 {
+        return Err(IoError::Bus(format!("ID {id}: short center profile read")));
+    }
+    if extended && registers[..5] != [3, 46, 0, 10, 31] {
+        return Err(IoError::Bus(format!(
+            "ID {id}: extended center feedback requires verified HD-1910 firmware 3.46 (model 10/31, little endian)"
+        )));
+    }
+    let min = u16::from_le_bytes([registers[9], registers[10]]);
+    let max = u16::from_le_bytes([registers[11], registers[12]]);
+    let phase = registers[18];
+    let mode = registers[33];
+    if !matches!(mode, 0 | 4) || min >= max || max > 4095 {
+        return Err(IoError::Bus(format!(
+            "ID {id}: center requires single-turn position mode and valid limits; mode={mode}, limits={min}..{max}"
+        )));
+    }
+    if extended && phase & 0x10 == 0 {
+        return Err(IoError::Bus(format!(
+            "ID {id}: full-angle position feedback is disabled (phase={phase})"
+        )));
+    }
+    Ok(())
 }
 
 /// Start of the feedback block: `present_position` (56, 2) · `present_speed` (58, 2) ·
@@ -392,13 +416,20 @@ impl FeetechIo {
         let speed = u16::from_le_bytes([present[2], present[3]]) & 0x7fff;
         if decoded != expected
             || speed > 5
-            || position.is_some_and(|p| current_position.abs_diff(p) > 2)
+            || position
+                .is_some_and(|p| sign_magnitude(current_position).abs_diff(sign_magnitude(p)) > 2)
         {
             return Err(IoError::Bus(
                 "center preview is stale or servo is moving; refresh before writing".into(),
             ));
         }
+        let extended = position.is_some_and(|p| p > 4095 || current_position > 4095);
         if let Some(preview) = position {
+            validate_studio_center_profile(
+                id,
+                &read(&mut self.controller, VERSION_ADDR, 34)?,
+                extended,
+            )?;
             let calculated = studio_center_offset(expected, preview)?;
             if offset != calculated {
                 return Err(IoError::Bus(format!(
@@ -409,8 +440,15 @@ impl FeetechIo {
         let new = encode_studio_offset(offset)?.to_le_bytes().to_vec();
         self.with_eeprom_unlocked(id, |controller| {
             let operation: RpResult<()> = (|| {
-                controller.write_raw_data(id, 31, new.clone())?;
-                std::thread::sleep(EEPROM_SETTLE);
+                if extended {
+                    // A register-31 write alone can leave the feedback a whole turn away.
+                    let calibration = controller.calibrate_hd1910_center(id);
+                    std::thread::sleep(Duration::from_millis(100));
+                    calibration?;
+                } else {
+                    controller.write_raw_data(id, 31, new.clone())?;
+                    std::thread::sleep(EEPROM_SETTLE);
+                }
                 let actual = controller.read_raw_data(id, 31, 2)?;
                 if actual != new {
                     return Err(std::io::Error::other("offset readback mismatch").into());
@@ -432,14 +470,22 @@ impl FeetechIo {
             if let Err(error) = operation {
                 let rollback = controller
                     .write_raw_data(id, 31, old.clone())
-                    .and_then(|_| controller.read_raw_data(id, 31, 2));
+                    .and_then(|_| {
+                        std::thread::sleep(EEPROM_SETTLE);
+                        controller.read_raw_data(id, 31, 2)
+                    });
+                let rollback_status = match rollback {
+                    Ok(value) if value == old && extended => match controller.read_raw_data(id, 56, 2) {
+                        Ok(value) if value.len() == 2 && sign_magnitude(u16::from_le_bytes([value[0], value[1]]))
+                            .abs_diff(sign_magnitude(current_position)) <= 2 => "verified".to_string(),
+                        _ => "offset restored, full-angle position unverified; inspect hardware".to_string(),
+                    },
+                    Ok(value) if value == old => "verified".to_string(),
+                    Ok(_) => "READBACK MISMATCH; inspect hardware".to_string(),
+                    Err(e) => format!("FAILED: {e}"),
+                };
                 return Err(std::io::Error::other(format!(
-                    "{error}; rollback: {}",
-                    match rollback {
-                        Ok(value) if value == old => "verified".to_string(),
-                        Ok(_) => "READBACK MISMATCH; inspect hardware".to_string(),
-                        Err(e) => format!("FAILED: {e}"),
-                    }
+                    "{error}; rollback: {rollback_status}"
                 ))
                 .into());
             }
@@ -1115,6 +1161,10 @@ impl RobotIo for FeetechIo {
             .unwrap_or_default()
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "bus_feetech/center_tests.rs"]
+mod center_tests;
 
 #[cfg(test)]
 mod tests {

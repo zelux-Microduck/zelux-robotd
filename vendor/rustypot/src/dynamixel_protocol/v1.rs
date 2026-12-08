@@ -245,6 +245,7 @@ pub(crate) enum InstructionKindV1 {
     Write,
     FactoryReset,
     Reboot,
+    FeetechCalibrate,
     SyncWrite,
     SyncRead,
 }
@@ -257,6 +258,7 @@ impl InstructionKindV1 {
             InstructionKindV1::Write => 0x03,
             InstructionKindV1::FactoryReset => 0x06,
             InstructionKindV1::Reboot => 0x08,
+            InstructionKindV1::FeetechCalibrate => 0x0b,
             InstructionKindV1::SyncRead => 0x82,
             InstructionKindV1::SyncWrite => 0x83,
         }
@@ -266,6 +268,30 @@ impl InstructionKindV1 {
 #[derive(Debug)]
 pub(crate) struct V1;
 impl Protocol<PacketV1> for V1 {}
+
+fn hd1910_center_packet(id: u8) -> InstructionPacketV1 {
+    InstructionPacketV1 {
+        id,
+        instruction: InstructionKindV1::FeetechCalibrate,
+        params: 2048u16.to_le_bytes().to_vec(),
+    }
+}
+
+/// HD-1910 HLS firmware recalibrates the current position to the supplied count.
+pub(crate) fn hd1910_calibrate_center(port: &mut dyn serialport::SerialPort, id: u8) -> Result<()> {
+    if id >= BROADCAST_ID {
+        return Err(std::io::Error::other("HD-1910 calibration requires a unicast ID").into());
+    }
+    V1.send_instruction_packet(port, &hd1910_center_packet(id))?;
+    let ack = V1.read_status_packet(port, id)?;
+    if !ack.errors().is_empty() || !ack.params().is_empty() {
+        return Err(std::io::Error::other(format!(
+            "unexpected calibration reply from {id}: {ack:?}"
+        ))
+        .into());
+    }
+    Ok(())
+}
 
 fn crc(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
@@ -284,6 +310,14 @@ mod tests {
         let p = PacketV1::ping_packet(1);
         let bytes = p.to_bytes();
         assert_eq!(bytes, [0xFF, 0xFF, 0x01, 0x02, 0x01, 0xFB]);
+    }
+
+    #[test]
+    fn hd1910_center_command_is_targeted_and_little_endian() {
+        assert_eq!(
+            hd1910_center_packet(1).to_bytes(),
+            [255, 255, 1, 4, 11, 0, 8, 231]
+        );
     }
 
     #[test]

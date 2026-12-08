@@ -4,6 +4,7 @@ mod packet;
 use packet::{InstructionPacket, Packet, StatusPacket};
 
 mod v1;
+pub(crate) use v1::hd1910_calibrate_center;
 use v1::V1;
 
 mod v2;

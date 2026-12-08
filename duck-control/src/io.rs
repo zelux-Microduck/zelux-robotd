@@ -16,16 +16,11 @@ pub fn validate_servo_maintenance(command: &duck_ipc_proto::ServoSessionCommand)
     if let duck_ipc_proto::ServoSessionCommand::SetOffset {
         expected_offset,
         offset,
-        expected_position,
         confirmed,
         ..
     } = command
     {
-        if !confirmed
-            || expected_offset.unsigned_abs() > 2047
-            || offset.unsigned_abs() > 2047
-            || expected_position.is_some_and(|position| position > 4095)
-        {
+        if !confirmed || expected_offset.unsigned_abs() > 2047 || offset.unsigned_abs() > 2047 {
             return Err(IoError::Bus(
                 "offset change requires confirmation and bounded HD-1910 values".into(),
             ));
@@ -470,6 +465,7 @@ mod servo_center_validation_tests {
         assert!(validate_servo_maintenance(&command(true, -12, Some(2060))).is_ok());
         assert!(validate_servo_maintenance(&command(false, -12, Some(2060))).is_err());
         assert!(validate_servo_maintenance(&command(true, 2048, None)).is_err());
-        assert!(validate_servo_maintenance(&command(true, 0, Some(4096))).is_err());
+        // Register 56 carries a u16 wire value, validated against the model by the bus owner.
+        assert!(validate_servo_maintenance(&command(true, 0, Some(0x9001))).is_ok());
     }
 }
