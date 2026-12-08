@@ -11,6 +11,59 @@
 use crate::imu::ImuData;
 use crate::model::NUM_JOINTS;
 
+/// The maintenance adapter offered by the active bus. A profile identifies an adapter;
+/// each center operation independently verifies the selected physical servo.
+pub(crate) enum StudioServoProfile<'a> {
+    Feetech { hd1910: &'a [bool; NUM_JOINTS] },
+    Dynamixel,
+}
+
+impl StudioServoProfile<'_> {
+    pub(crate) fn describe(&self, ids: &[u8]) -> Result<Vec<u8>> {
+        use crate::model::{JOINT_IDS, JOINT_NAMES, joint_ids};
+        let available = matches!(self, Self::Feetech { .. });
+        let center = matches!(self, Self::Feetech { hd1910 } if hd1910.contains(&true));
+        let all_hd1910 =
+            matches!(self, Self::Feetech { hd1910 } if hd1910.iter().all(|&known| known));
+        let layout =
+            if all_hd1910 && (ids == JOINT_IDS.as_slice() || ids == joint_ids(true).as_slice()) {
+                Some("microduck-15")
+            } else {
+                None
+            };
+        let joints = ids
+            .iter()
+            .zip(JOINT_NAMES)
+            .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+            .collect::<Vec<_>>();
+        let (profile_id, reason) = match self {
+            Self::Feetech { .. } if center => ("feetech-hd1910", None),
+            Self::Feetech { .. } => (
+                "feetech-sts",
+                Some("No recognized HD-1910 center adapter for these servos"),
+            ),
+            Self::Dynamixel => (
+                "dynamixel2",
+                Some("Studio maintenance has no Dynamixel adapter"),
+            ),
+        };
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "zelux.servo-maintenance/v1", "profile_id": profile_id,
+            "available": available, "reason": reason, "layout_id": layout, "joints": joints,
+            "target": 2048, "unit": "ticks", "ticks_per_turn": 4096,
+            "position_min": 0, "position_max": 4095,
+            "offset_min": if center { -2047 } else { 0 },
+            "offset_max": if center { 2047 } else { 0 },
+            "capabilities": {
+                "center": center, "restore": center, "goal": available,
+                "torque": available, "read": available, "registers": available,
+                "software_direction": available
+            }
+        }))
+        .map_err(|e| IoError::Bus(format!("encode servo maintenance profile: {e}")))
+    }
+}
+
 /// Validate common Studio servo write safety before delegating to a bus backend.
 pub fn validate_servo_maintenance(command: &duck_ipc_proto::ServoSessionCommand) -> Result<()> {
     if let duck_ipc_proto::ServoSessionCommand::SetOffset {

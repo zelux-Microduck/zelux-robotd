@@ -79,7 +79,8 @@ fn validate_studio_center_profile(id: u8, registers: &[u8], extended: bool) -> R
     if registers.len() != 34 {
         return Err(IoError::Bus(format!("ID {id}: short center profile read")));
     }
-    if extended && registers[..5] != [3, 46, 0, 10, 31] {
+    validate_studio_center_identity(id, registers)?;
+    if extended && registers[..2] != [3, 46] {
         return Err(IoError::Bus(format!(
             "ID {id}: extended center feedback requires verified HD-1910 firmware 3.46 (model 10/31, little endian)"
         )));
@@ -99,6 +100,35 @@ fn validate_studio_center_profile(id: u8, registers: &[u8], extended: bool) -> R
         )));
     }
     Ok(())
+}
+
+fn validate_studio_center_identity(id: u8, registers: &[u8]) -> Result<()> {
+    if registers.get(2..5) != Some(&[0, 10, 31][..]) {
+        return Err(IoError::Bus(format!(
+            "ID {id}: HD-1910 center requires little-endian model 10/31"
+        )));
+    }
+    Ok(())
+}
+
+struct StudioCenterState {
+    raw_offset: u16,
+    offset: i16,
+    position: u16,
+}
+
+impl StudioCenterState {
+    fn check_expected(&self, id: u8, offset: i16, position: Option<u16>) -> Result<()> {
+        if self.offset != offset
+            || position
+                .is_some_and(|p| sign_magnitude(self.position).abs_diff(sign_magnitude(p)) > 2)
+        {
+            return Err(IoError::Bus(format!(
+                "ID {id}: center preview is stale; refresh before writing"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Start of the feedback block: `present_position` (56, 2) · `present_speed` (58, 2) ·
@@ -222,6 +252,9 @@ impl FeetechConfig {
 pub struct FeetechIo {
     controller: Sts3215Controller,
     config: FeetechConfig,
+    /// From the existing startup version reads, indexed in the active joint order.
+    /// Center writes always verify the individual servo's identity again.
+    studio_hd1910: [bool; NUM_JOINTS],
     /// Encoder steps per second for one count of a speed register — 1 or 50, from `phase`.
     /// Read at [`Self::check_registers`]; 1 until then, which is what the servos ship with.
     speed_steps_per_count: f64,
@@ -262,6 +295,15 @@ impl FeetechIo {
         use duck_ipc_proto::ServoSessionCommand as Command;
         crate::io::validate_servo_maintenance(command)?;
         match command {
+            Command::CenterProfile {} => crate::io::StudioServoProfile::Feetech {
+                hd1910: &self.studio_hd1910,
+            }
+            .describe(&self.config.joint_ids),
+            Command::CenterPreview {
+                servo_id,
+                expected_position,
+                expected_offset,
+            } => self.studio_center_preview(*servo_id, *expected_position, *expected_offset),
             Command::SetOffset {
                 servo_id,
                 expected_offset,
@@ -389,6 +431,85 @@ impl FeetechIo {
         }
     }
 
+    fn read_center_register(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+        self.controller
+            .read_raw_data(id, address, length)
+            .map_err(|e| IoError::Bus(format!("ID {id}: read center register {address}: {e}")))
+    }
+
+    fn studio_center_state(&mut self, id: u8) -> Result<StudioCenterState> {
+        if !self.config.joint_ids.contains(&id) {
+            return Err(IoError::Bus(format!(
+                "servo ID {id} is not a configured joint"
+            )));
+        }
+        let torque = self.read_center_register(id, 40, 1)?;
+        let old = self.read_center_register(id, 31, 2)?;
+        let present = self.read_center_register(id, 56, 4)?;
+        if torque.as_slice() != [0] || old.len() != 2 || present.len() != 4 {
+            return Err(IoError::Bus(format!(
+                "ID {id}: center calibration requires torque off and valid feedback"
+            )));
+        }
+        let speed = u16::from_le_bytes([present[2], present[3]]) & 0x7fff;
+        if speed > 5 {
+            return Err(IoError::Bus(format!(
+                "ID {id}: servo is moving; refresh before writing"
+            )));
+        }
+        let raw_offset = u16::from_le_bytes([old[0], old[1]]);
+        Ok(StudioCenterState {
+            raw_offset,
+            offset: decode_studio_offset(raw_offset)
+                .map_err(|e| IoError::Bus(format!("ID {id}: {e}")))?,
+            position: u16::from_le_bytes([present[0], present[1]]),
+        })
+    }
+
+    fn studio_center_plan(
+        &mut self,
+        id: u8,
+        state: &StudioCenterState,
+        preview: u16,
+    ) -> Result<(i16, bool)> {
+        let extended = preview > 4095 || state.position > 4095;
+        validate_studio_center_profile(
+            id,
+            &self.read_center_register(id, VERSION_ADDR, 34)?,
+            extended,
+        )?;
+        let offset = studio_center_offset(state.offset, preview)
+            .map_err(|e| IoError::Bus(format!("ID {id}: {e}")))?;
+        Ok((offset, extended))
+    }
+
+    fn studio_center_preview(
+        &mut self,
+        id: u8,
+        position: Option<u16>,
+        offset: Option<i16>,
+    ) -> Result<Vec<u8>> {
+        if position.is_some() != offset.is_some() {
+            return Err(IoError::Bus(format!(
+                "ID {id}: expected_position and expected_offset must be provided together"
+            )));
+        }
+        let state = self.studio_center_state(id)?;
+        if let Some(expected) = offset {
+            state.check_expected(id, expected, position)?;
+        }
+        let raw = position.unwrap_or(state.position);
+        let (planned, _) = self.studio_center_plan(id, &state, raw)?;
+        let pos = sign_magnitude(raw).rem_euclid(4096);
+        let diff_deg = f64::from(2048 - pos) * 360.0 / 4096.0;
+        serde_json::to_vec(&serde_json::json!({
+            "id": id, "raw_pos": raw, "pos": pos, "target": 2048,
+            "offset": state.offset, "planned_offset": planned, "torque": false,
+            "diff_deg": (diff_deg * 10.0).round() / 10.0
+        }))
+        .map_err(|e| IoError::Bus(format!("encode center preview: {e}")))
+    }
+
     fn studio_set_offset(
         &mut self,
         id: u8,
@@ -396,47 +517,26 @@ impl FeetechIo {
         offset: i16,
         position: Option<u16>,
     ) -> Result<Vec<u8>> {
-        validate_studio_id(id)?;
-        let read = |controller: &mut Sts3215Controller, address, length| {
-            controller
-                .read_raw_data(id, address, length)
-                .map_err(|e| IoError::Bus(format!("read center register {address}: {e}")))
-        };
-        let torque = read(&mut self.controller, 40, 1)?;
-        let old = read(&mut self.controller, 31, 2)?;
-        let present = read(&mut self.controller, 56, 4)?;
-        if torque.as_slice() != [0] || old.len() != 2 || present.len() != 4 {
-            return Err(IoError::Bus(
-                "center calibration requires torque off and valid feedback".into(),
-            ));
-        }
-        let raw = u16::from_le_bytes([old[0], old[1]]);
-        let decoded = decode_studio_offset(raw)?;
-        let current_position = u16::from_le_bytes([present[0], present[1]]);
-        let speed = u16::from_le_bytes([present[2], present[3]]) & 0x7fff;
-        if decoded != expected
-            || speed > 5
-            || position
-                .is_some_and(|p| sign_magnitude(current_position).abs_diff(sign_magnitude(p)) > 2)
-        {
-            return Err(IoError::Bus(
-                "center preview is stale or servo is moving; refresh before writing".into(),
-            ));
-        }
-        let extended = position.is_some_and(|p| p > 4095 || current_position > 4095);
-        if let Some(preview) = position {
-            validate_studio_center_profile(
-                id,
-                &read(&mut self.controller, VERSION_ADDR, 34)?,
-                extended,
-            )?;
-            let calculated = studio_center_offset(expected, preview)?;
+        let state = self.studio_center_state(id)?;
+        let current_position = state.position;
+        state.check_expected(id, expected, position)?;
+        let extended = if let Some(preview) = position {
+            let (calculated, extended) = self.studio_center_plan(id, &state, preview)?;
             if offset != calculated {
                 return Err(IoError::Bus(format!(
-                    "center offset calculation mismatch: expected {calculated}, got {offset}; update Agent and servo driver"
+                    "ID {id}: center offset calculation mismatch: expected {calculated}, got {offset}; refresh the preview"
                 )));
             }
-        }
+            extended
+        } else {
+            // Restore uses the journal's saved offset, independent of the current physical pose.
+            validate_studio_center_identity(
+                id,
+                &self.read_center_register(id, VERSION_ADDR, VERSION_LEN)?,
+            )?;
+            false
+        };
+        let old = state.raw_offset.to_le_bytes().to_vec();
         let new = encode_studio_offset(offset)?.to_le_bytes().to_vec();
         self.with_eeprom_unlocked(id, |controller| {
             let operation: RpResult<()> = (|| {
@@ -499,6 +599,7 @@ impl FeetechIo {
         Ok(Self {
             controller: open_controller(port, BAUD_RATE)?,
             config,
+            studio_hd1910: [false; NUM_JOINTS],
             speed_steps_per_count: 1.0,
             last_slow: None,
             imu_dxl: None,
@@ -541,6 +642,9 @@ impl FeetechIo {
                 expected: VERSION_LEN as usize,
                 got: version.len(),
             });
+        }
+        if let Some(index) = self.config.joint_ids.iter().position(|&joint| joint == id) {
+            self.studio_hd1910[index] = validate_studio_center_identity(id, &version).is_ok();
         }
         // Register 2 is the endianness flag; 0 is little-endian, which every decode below
         // assumes. The potentiometer SCS family is big-endian and shares the instruction set.

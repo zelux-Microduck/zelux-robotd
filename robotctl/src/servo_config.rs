@@ -45,17 +45,16 @@ fn edit(
         )?;
     }
     let params = robotd_params::Params::load(file, true).map_err(|e| e.to_string())?;
-    let saved = match params.bus.protocol {
-        robotd_params::BusProtocol::FeetechSts => "feetech-sts",
-        robotd_params::BusProtocol::Dynamixel2 => "dynamixel2",
-    };
+    let options = params.servo_protocol_options(file);
+    let requires_feetech = options
+        .iter()
+        .any(|o| o.value == robotd_params::BusProtocol::Dynamixel2 && o.disabled);
     Ok(
         serde_json::json!({"accepted": true, "schema": "zelux.servo-protocol/v1",
-        "daemon_running": false, "runtime": null, "saved": saved,
+        "daemon_running": false, "runtime": null, "saved": params.bus.protocol,
         "pending_restart": false, "pending_start": true, "restart_supported": false,
         "maintenance_supported": false,
-        "requires_feetech": params.policy.profile.is_hd1910()
-            || params.bus.imu.model == Some(robotd_params::ImuModel::QingmuA1),
+        "requires_feetech": requires_feetech, "options": options,
         "note": "robotd 未运行；配置将在下次启动加载。未启动服务，未访问舵机。"}),
     )
 }
@@ -131,5 +130,33 @@ mod tests {
         lock.try_lock().unwrap();
         assert!(edit(&file, &socket, None, None, false).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn offline_options_reflect_the_same_a1_constraint_as_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("robotd.toml");
+        let socket = dir.path().join("robotd.sock");
+        std::fs::write(
+            &file,
+            "[bus]\nprotocol='feetech-sts'\n[bus.imu]\nsource='imu-dxl'\nmodel='qingmu-a1'\n",
+        )
+        .unwrap();
+        let status = edit(&file, &socket, None, None, false).unwrap();
+        assert_eq!(status["requires_feetech"], true);
+        let options = status["options"].as_array().unwrap();
+        let dxl = options.iter().find(|o| o["value"] == "dynamixel2").unwrap();
+        assert_eq!(dxl["disabled"], true);
+        assert!(dxl["reason"].as_str().unwrap().contains("qingmu-a1"));
+        assert!(
+            edit(
+                &file,
+                &socket,
+                Some("dynamixel2"),
+                Some("feetech-sts"),
+                true
+            )
+            .is_err()
+        );
     }
 }
