@@ -50,6 +50,7 @@ impl StudioServoProfile<'_> {
         serde_json::to_vec(&serde_json::json!({
             "schema": "zelux.servo-maintenance/v1", "profile_id": profile_id,
             "available": available, "reason": reason, "layout_id": layout, "joints": joints,
+            "register_map": all_hd1910.then_some("feetech-sts-hd1910/v1"),
             "target": 2048, "unit": "ticks", "ticks_per_turn": 4096,
             "position_min": 0, "position_max": 4095,
             "offset_min": if center { -2047 } else { 0 },
