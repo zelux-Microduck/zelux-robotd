@@ -54,6 +54,16 @@ generate_servo!(
     reg: (maximum_acceleration, rw, 85, u16, None),
 );
 
+impl Sts3215Controller {
+    /// Send the HD-1910 target-center instruction after the caller has verified the model.
+    pub fn calibrate_hd1910_center(&mut self, id: u8) -> crate::Result<()> {
+        crate::dynamixel_protocol::hd1910_calibrate_center(
+            self.serial_port.as_deref_mut().unwrap(),
+            id,
+        )
+    }
+}
+
 pub struct Velocity;
 
 impl Conversion for Velocity {

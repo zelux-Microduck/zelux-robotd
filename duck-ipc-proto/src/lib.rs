@@ -3406,6 +3406,7 @@ pub enum ServoSessionCommand {
         servo_id: u8,
         expected_offset: i16,
         offset: i16,
+        /// Raw little-endian register 56 word at preview time. Keep the turn for stale checks.
         expected_position: Option<u16>,
         confirmed: bool,
     },
