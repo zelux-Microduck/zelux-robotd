@@ -5135,15 +5135,17 @@ fn servo_protocol_request_with_restart(
         Ok(p) => p,
         Err(e) => return refused(e),
     };
+    let options = saved.servo_protocol_options(&state.config_path);
+    let requires_feetech = options
+        .iter()
+        .any(|o| o.value == params::BusProtocol::Dynamixel2 && o.disabled);
     serde_json::json!({"accepted": true, "schema": "zelux.servo-protocol/v1",
         "instance_id": state.imu_runtime.instance_id, "restart_supported": true,
         "runtime": name(state.servo_protocol), "saved": name(saved.bus.protocol),
         "pending_restart": saved.bus.protocol != state.servo_protocol,
-        "options": [{"value": "feetech-sts", "label": "飞特 STS（HD1910 等兼容型号）"},
-                    {"value": "dynamixel2", "label": "Dynamixel Protocol 2.0"}],
+        "options": options,
         "maintenance_supported": state.servo_protocol == params::BusProtocol::FeetechSts,
-        "requires_feetech": parsed.policy.profile.is_hd1910()
-            || parsed.bus.imu.model.is_some(),
+        "requires_feetech": requires_feetech,
         "note": "仅保存；不在线切换、不自动重启、不写舵机寄存器。Dynamixel 寄存器维护尚不受 Studio 适配器支持。"})
 }
 

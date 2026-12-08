@@ -1942,6 +1942,14 @@ pub enum BusProtocol {
     FeetechSts,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ServoProtocolOption {
+    pub value: BusProtocol,
+    pub label: &'static str,
+    pub disabled: bool,
+    pub reason: Option<String>,
+}
+
 /// What the Feetech backend cannot read off the bus. Both values are measured on the robot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -2094,6 +2102,25 @@ pub const BITRATE_MIN: u32 = 100_000;
 pub const BITRATE_MAX: u32 = 20_000_000;
 
 impl Params {
+    /// Online and offline selectors offer exactly the configurations accepted by the editor.
+    pub fn servo_protocol_options(&self, path: &Path) -> [ServoProtocolOption; 2] {
+        [
+            (BusProtocol::FeetechSts, "飞特 STS（HD1910 等兼容型号）"),
+            (BusProtocol::Dynamixel2, "Dynamixel Protocol 2.0"),
+        ]
+        .map(|(value, label)| {
+            let mut candidate = self.clone();
+            candidate.bus.protocol = value;
+            let reason = candidate.validate(path).err().map(|e| e.to_string());
+            ServoProtocolOption {
+                value,
+                label,
+                disabled: reason.is_some(),
+                reason,
+            }
+        })
+    }
+
     /// Load from `path`. A missing file at the *default* location is not an error — an
     /// unprovisioned board should still come up on defaults rather than refuse to start,
     /// and a daemon that will not start is much harder to diagnose remotely than one

@@ -473,7 +473,9 @@ impl RobotIo for DynamixelIo {
             }
         }
         match command {
-            Command::SetOffset { .. } => Err(IoError::Bus(
+            Command::CenterProfile {} => crate::io::StudioServoProfile::Dynamixel
+                .describe(&self.ids[usize::from(self.embedded_imu)..]),
+            Command::CenterPreview { .. } | Command::SetOffset { .. } => Err(IoError::Bus(
                 "HD-1910 center calibration is unavailable on Dynamixel".into(),
             )),
             Command::Snapshot => {
@@ -784,6 +786,53 @@ fn dynamixel_read_ids(embedded_imu: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamixel_center_profile_and_rejection_do_not_touch_the_bus_or_list_the_imu() {
+        use duck_ipc_proto::ServoSessionCommand::{CenterPreview, CenterProfile, SetOffset};
+        let mut io = DynamixelIo {
+            controller: Xl330Controller::new(), // no serial connection
+            port: String::new(),
+            ids: dynamixel_read_ids(true),
+            embedded_imu: true,
+            imu_dxl: None,
+            imu: SflpDecoder::default(),
+            stale_imu: StaleImuTracker::default(),
+        };
+        let profile: serde_json::Value =
+            serde_json::from_slice(&io.servo_maintenance(&CenterProfile {}).unwrap()).unwrap();
+        assert_eq!(profile["available"], false);
+        assert!(
+            profile["capabilities"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v.as_bool() == Some(false))
+        );
+        assert_eq!(profile["joints"].as_array().unwrap().len(), JOINT_IDS.len());
+        assert_eq!(profile["joints"][0]["id"], JOINT_IDS[0]);
+        for command in [
+            CenterPreview {
+                servo_id: 20,
+                expected_position: None,
+                expected_offset: None,
+            },
+            SetOffset {
+                servo_id: 20,
+                expected_offset: 0,
+                offset: 125,
+                expected_position: Some(2173),
+                confirmed: true,
+            },
+        ] {
+            assert!(
+                io.servo_maintenance(&command)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Dynamixel")
+            );
+        }
+    }
 
     #[test]
     fn studio_dynamixel_write_allowlist_enforces_eeprom_marker_and_bounds() {

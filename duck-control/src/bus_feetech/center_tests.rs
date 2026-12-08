@@ -22,7 +22,7 @@ fn extended_center_profile_requires_model_firmware_mode_limits_and_full_feedback
         assert!(validate_studio_center_profile(ID, &registers, true).is_err());
         assert_eq!(
             validate_studio_center_profile(ID, &registers, false).is_ok(),
-            !matches!(register, 33 | 12)
+            !matches!(register, 2 | 3 | 33 | 12)
         );
     }
     let mut registers = profile();
@@ -44,7 +44,10 @@ fn frame(body: &[u8]) -> Vec<u8> {
     packet
 }
 
-fn center_with(preview: u16, offset: i16, exchanges: Vec<Exchange>) -> Result<Vec<u8>> {
+fn on_bus(
+    exchanges: Vec<Exchange>,
+    operation: impl FnOnce(&mut FeetechIo) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let (mut host, mut servo) = serialport::TTYPort::pair().unwrap();
     host.set_timeout(Duration::from_secs(1)).unwrap();
     servo.set_timeout(Duration::from_secs(2)).unwrap();
@@ -71,16 +74,23 @@ fn center_with(preview: u16, offset: i16, exchanges: Vec<Exchange>) -> Result<Ve
             .with_protocol_v1()
             .with_serial_port(Box::new(host)),
         config: FeetechConfig::default(),
+        studio_hd1910: [true; NUM_JOINTS],
         speed_steps_per_count: 1.0,
         last_slow: None,
         imu_dxl: None,
         native: Default::default(),
         last_slow_at: None,
     };
-    let result = bus.studio_set_offset(ID, 0, offset, Some(preview));
+    let result = operation(&mut bus);
     finish.send(()).unwrap();
     responder.join().unwrap();
     result
+}
+
+fn center_with(preview: u16, offset: i16, exchanges: Vec<Exchange>) -> Result<Vec<u8>> {
+    on_bus(exchanges, |bus| {
+        bus.studio_set_offset(ID, 0, offset, Some(preview))
+    })
 }
 
 fn preflight(current: u16) -> Vec<Exchange> {
@@ -90,6 +100,14 @@ fn preflight(current: u16) -> Vec<Exchange> {
         (vec![2, 31, 2], vec![0, 0]),
         (vec![2, 56, 4], vec![lo, hi, 0, 0]),
     ]
+}
+
+fn preview(id: u8) -> duck_ipc_proto::ServoSessionCommand {
+    duck_ipc_proto::ServoSessionCommand::CenterPreview {
+        servo_id: id,
+        expected_position: None,
+        expected_offset: None,
+    }
 }
 
 #[test]
@@ -150,4 +168,161 @@ fn single_turn_center_keeps_verified_register_write() {
         (vec![3, 55, 1], vec![]),
     ]);
     center_with(2173, 125, exchanges).unwrap();
+}
+
+#[test]
+fn center_preview_is_read_only_and_matches_the_offset_cas_inputs() {
+    for (raw, pos, planned) in [(2173, 2173, 125), (0x8040, 4032, 1984), (4099, 3, -2045)] {
+        let mut exchanges = preflight(raw);
+        exchanges.push((vec![2, 0, 34], profile()));
+        let bytes = on_bus(exchanges, |bus| bus.servo_maintenance(&preview(ID))).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row["id"], ID);
+        assert_eq!(row["raw_pos"], raw);
+        assert_eq!(row["pos"], pos);
+        assert_eq!(row["offset"], 0);
+        assert_eq!(row["planned_offset"], planned);
+        assert_eq!(row["target"], 2048);
+        assert_eq!(row["torque"], false);
+        assert!(row["diff_deg"].is_number());
+    }
+}
+
+#[test]
+fn center_preview_and_write_refuse_unsafe_feedback_before_unlocking() {
+    for (reason, exchanges) in [
+        ("torque off", {
+            let mut v = preflight(2173);
+            v[0].1[0] = 1;
+            v
+        }),
+        ("moving", {
+            let mut v = preflight(2173);
+            v[2].1[2..].copy_from_slice(&0x8006u16.to_le_bytes());
+            v
+        }),
+        ("model", {
+            let mut v = preflight(2173);
+            let mut p = profile();
+            p[4] = 32;
+            v.push((vec![2, 0, 34], p));
+            v
+        }),
+        ("single-turn", {
+            let mut v = preflight(2173);
+            let mut p = profile();
+            p[33] = 3;
+            v.push((vec![2, 0, 34], p));
+            v
+        }),
+    ] {
+        let read =
+            on_bus(exchanges.clone(), |bus| bus.servo_maintenance(&preview(ID))).unwrap_err();
+        let write = center_with(2173, 125, exchanges).unwrap_err();
+        for error in [read, write] {
+            let text = error.to_string();
+            assert!(text.contains(reason) && text.contains("ID 20"), "{text}");
+        }
+    }
+    let invalid = on_bus(vec![], |bus| bus.servo_maintenance(&preview(254))).unwrap_err();
+    assert!(invalid.to_string().contains("not a configured joint"));
+}
+
+#[test]
+fn center_preview_rechecks_the_original_plan_with_unfolded_cas_tolerance() {
+    use duck_ipc_proto::ServoSessionCommand::CenterPreview;
+    for (original, current) in [(2173u16, 2174u16), (2173, 2172), (0x8001, 1)] {
+        let mut exchanges = preflight(current);
+        exchanges.push((vec![2, 0, 34], profile()));
+        let bytes = on_bus(exchanges, |bus| {
+            bus.servo_maintenance(&CenterPreview {
+                servo_id: ID,
+                expected_position: Some(original),
+                expected_offset: Some(0),
+            })
+        })
+        .unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row["raw_pos"], original);
+        assert_eq!(row["pos"], sign_magnitude(original).rem_euclid(4096));
+        assert_eq!(
+            row["planned_offset"],
+            studio_center_offset(0, original).unwrap()
+        );
+    }
+    for (original, current, expected_offset) in
+        [(2173u16, 2176u16, 0), (0x8040, 4032, 0), (2173, 2173, -1)]
+    {
+        let error = on_bus(preflight(current), |bus| {
+            bus.servo_maintenance(&CenterPreview {
+                servo_id: ID,
+                expected_position: Some(original),
+                expected_offset: Some(expected_offset),
+            })
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("stale"));
+    }
+    for (position, offset) in [(Some(2173), None), (None, Some(0))] {
+        let error = on_bus(vec![], |bus| {
+            bus.servo_maintenance(&CenterPreview {
+                servo_id: ID,
+                expected_position: position,
+                expected_offset: offset,
+            })
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("together"));
+    }
+}
+
+#[test]
+fn center_restore_uses_the_saved_offset_only_after_recognizing_the_model() {
+    let mut unknown = preflight(2173);
+    unknown.push((vec![2, 0, 5], vec![3, 46, 0, 10, 32]));
+    assert!(
+        on_bus(unknown, |bus| bus.studio_set_offset(ID, 0, -25, None))
+            .unwrap_err()
+            .to_string()
+            .contains("model")
+    );
+    let mut known = preflight(2173);
+    known.extend([
+        (vec![2, 0, 5], vec![3, 42, 0, 10, 31]),
+        (vec![3, 55, 0], vec![]),
+        (vec![3, 31, 25, 128], vec![]),
+        (vec![2, 31, 2], vec![25, 128]),
+        (vec![3, 55, 1], vec![]),
+    ]);
+    on_bus(known, |bus| bus.studio_set_offset(ID, 0, -25, None)).unwrap();
+}
+
+#[test]
+fn center_profile_uses_mirrored_runtime_ids_and_reports_mixed_models_without_bus_io() {
+    use duck_ipc_proto::ServoSessionCommand::CenterProfile;
+    let bytes = on_bus(vec![], |bus| {
+        bus.config = bus.config.clone().with_leg_mapping(true);
+        bus.servo_maintenance(&CenterProfile {})
+    })
+    .unwrap();
+    let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        profile["joints"][0],
+        serde_json::json!({"id": 10, "name": "left_hip_yaw"})
+    );
+    assert_eq!(profile["layout_id"], "microduck-15");
+    assert_eq!(profile["profile_id"], "feetech-hd1910");
+    for known in [true, false] {
+        let bytes = on_bus(vec![], |bus| {
+            bus.studio_hd1910 = [false; NUM_JOINTS];
+            bus.studio_hd1910[0] = known;
+            bus.servo_maintenance(&CenterProfile {})
+        })
+        .unwrap();
+        let mixed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(mixed["layout_id"].is_null());
+        assert_eq!(mixed["capabilities"]["center"], known);
+        assert_eq!(mixed["capabilities"]["restore"], known);
+        assert_eq!(mixed["capabilities"]["read"], true);
+    }
 }

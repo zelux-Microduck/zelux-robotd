@@ -370,7 +370,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 // v44: exported HD1910 per-network contracts and explicit skills profile.
 // v45: persistent, validated servo bus protocol selection (no live switching).
 // v46: explicitly confirmed, revision-checked servo protocol restart.
-pub const API_VERSION: u32 = 46;
+/// v47: read-only maintenance profile and per-servo center previews from the bus owner.
+pub const API_VERSION: u32 = 47;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -3401,6 +3402,17 @@ pub struct ImuRestartParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServoSessionCommand {
+    /// Report the active adapter's joint mapping and Studio maintenance capabilities.
+    CenterProfile {},
+    /// Validate the actual servo and calculate a preview without changing its registers.
+    CenterPreview {
+        servo_id: u8,
+        /// Supply both fields to revalidate an earlier preview against live feedback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_position: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_offset: Option<i16>,
+    },
     /// HD-1910 offset compare-and-set. Torque must already be off.
     SetOffset {
         servo_id: u8,
@@ -6619,5 +6631,41 @@ mod servo_merge_v39_tests {
         value["confirmed"] = serde_json::json!(true);
         let command = serde_json::from_value::<ServoSessionCommand>(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(command).unwrap(), value);
+    }
+}
+
+#[cfg(test)]
+mod servo_center_v47_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_only_center_commands_require_exactly_their_own_fields() {
+        for command in [
+            ServoSessionCommand::CenterProfile {},
+            ServoSessionCommand::CenterPreview {
+                servo_id: 20,
+                expected_position: None,
+                expected_offset: None,
+            },
+            ServoSessionCommand::CenterPreview {
+                servo_id: 20,
+                expected_position: Some(0x8040),
+                expected_offset: Some(-7),
+            },
+        ] {
+            let wire = serde_json::to_value(&command).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ServoSessionCommand>(wire).unwrap(),
+                command
+            );
+        }
+        for invalid in [
+            json!({"op":"center_preview"}),
+            json!({"op":"center_preview","servo_id":20,"offset":7}),
+            json!({"op":"center_profile","servo_id":20}),
+        ] {
+            assert!(serde_json::from_value::<ServoSessionCommand>(invalid).is_err());
+        }
     }
 }

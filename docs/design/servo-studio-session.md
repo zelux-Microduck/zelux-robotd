@@ -1,5 +1,26 @@
 # Studio servo sessions and robotd bus ownership
 
+## Maintenance profile and center preview (API v47)
+
+Under a maintenance lease, `center_profile` returns the active adapter's capabilities,
+joint IDs and logical names in runtime order, and its position and offset limits. The
+HD-1910 adapter recognizes model 10/31 with little-endian registers during the existing
+startup census. It reports the Microduck layout only when all models and the physical ID
+mapping match. A mixed bus can still preview a recognized servo individually.
+
+`center_preview {servo_id}` performs only register reads. It verifies the selected
+servo, checks torque, speed, position mode and limits, and returns both the displayed
+single-turn position and the original feedback word. Pass `offset`, `planned_offset`
+and `raw_pos` as the existing `set_offset` command's `expected_offset`, `offset`
+and `expected_position`. The write rechecks the servo and its full-angle position.
+To revalidate a batch before its first write, pass both `expected_offset` and
+`expected_position` to each `center_preview`. The offset must match exactly. The
+signed feedback may differ by at most two ticks, including across zero. A full turn
+is a different position. A successful recheck returns the original planned values.
+Restoring an explicit backup keeps the saved offset and omits `expected_position`.
+Clients need API v47 for these read-only commands. Results use UTF-8 JSON in the session's
+existing `data` field.
+
 ## 2026-12-02：舵机总线协议选择（API v45）
 
 ### 离线首次配置（2026-12-02）
