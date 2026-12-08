@@ -2,6 +2,8 @@
 //! Wire reference: IMU-DXL docs/PROTOCOL.md v1.2. This is NOT the old SFLP board.
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod b1_tests;
 pub(crate) mod transaction;
 
 use crate::imu::{ImuData, half, mul, rotate, rotate_inverse};
@@ -15,6 +17,17 @@ pub const DYNAMIXEL_ADDRESS: u8 = 124;
 pub const DYNAMIXEL_LENGTH: u8 = 12;
 pub const STATUS_ADDRESS: u8 = 143;
 pub const DRIVER_ID: &str = "zelux.imu.imu-dxl";
+const MD1030_SCALE: f64 = 1.0 / 16.4;
+const FT6_SCALE: f64 = 0.0175;
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+enum GyroScale {
+    Fixed(f64),
+    B1 {
+        detected: Option<f64>,
+        last_probe: Option<Instant>,
+    },
+}
 
 /// Input has already passed the bus library framing/ID/checksum checks.
 pub struct Frame {
@@ -54,7 +67,7 @@ impl Frame {
 /// this layout and can only establish successful-read freshness, not detect frozen fusion.
 pub struct ImuDxl {
     mount: [f64; 4],
-    gyro_degrees_per_count: f64,
+    gyro: GyroScale,
     max_age: Duration,
     last_sequence: Option<u8>,
     last_advance: Option<Instant>,
@@ -63,20 +76,37 @@ pub struct ImuDxl {
 
 impl ImuDxl {
     pub fn new(mount: [f64; 4], max_age: Duration, gyro_degrees_per_count: f64) -> Result<Self> {
+        if !gyro_degrees_per_count.is_finite() || gyro_degrees_per_count <= 0.0 {
+            return Err(IoError::Bus("IMU-DXL: invalid gyro scale".into()));
+        }
+        Self::with_scale(mount, max_age, GyroScale::Fixed(gyro_degrees_per_count))
+    }
+
+    pub fn md1030(mount: [f64; 4], max_age: Duration) -> Result<Self> {
+        Self::with_scale(mount, max_age, GyroScale::Fixed(MD1030_SCALE))
+    }
+
+    pub fn b1(mount: [f64; 4], max_age: Duration) -> Result<Self> {
+        Self::with_scale(
+            mount,
+            max_age,
+            GyroScale::B1 {
+                detected: None,
+                last_probe: None,
+            },
+        )
+    }
+
+    fn with_scale(mount: [f64; 4], max_age: Duration, gyro: GyroScale) -> Result<Self> {
         let norm = mount.iter().map(|x| x * x).sum::<f64>().sqrt();
-        if !norm.is_finite()
-            || norm < 1e-6
-            || max_age.is_zero()
-            || !gyro_degrees_per_count.is_finite()
-            || gyro_degrees_per_count <= 0.0
-        {
+        if !norm.is_finite() || norm < 1e-6 || max_age.is_zero() {
             return Err(IoError::Bus(
-                "IMU-DXL: invalid mounting quaternion, gyro scale or zero max_age".into(),
+                "IMU-DXL: invalid mounting quaternion or zero max_age".into(),
             ));
         }
         Ok(Self {
             mount: mount.map(|x| x / norm),
-            gyro_degrees_per_count,
+            gyro,
             max_age,
             last_sequence: None,
             last_advance: None,
@@ -84,10 +114,73 @@ impl ImuDxl {
         })
     }
 
+    /// Called by the shared bus owner before reading the normal 56/15 sample.
+    /// Fixed-scale clients and a healthy, identified B1 require no extra transaction.
+    pub fn prepare_feetech(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce(u8, u8, u8) -> Result<Vec<u8>>,
+    ) -> bool {
+        let GyroScale::B1 {
+            detected,
+            last_probe,
+        } = &mut self.gyro
+        else {
+            return true;
+        };
+        if detected.is_some()
+            && self
+                .last_advance
+                .max(*last_probe)
+                .is_some_and(|at| now.duration_since(at) >= self.max_age)
+        {
+            self.sample.ready = false;
+            *detected = None;
+        }
+        if detected.is_some() {
+            return true;
+        }
+        if last_probe.is_some_and(|at| now.duration_since(at) < PROBE_INTERVAL) {
+            return false;
+        }
+        *last_probe = Some(now);
+        let result = read(DEVICE_ID, 0, 5).and_then(|bytes| {
+            let (name, scale) = match bytes.as_slice() {
+                [0x06, 0x04, 0x4d, 0x44, 0x00] => ("1030", MD1030_SCALE),
+                [0x06, 0x00, 0x00, 0x00, 0xf2] => ("FT6", FT6_SCALE),
+                _ => {
+                    return Err(IoError::Bus(format!(
+                        "B1 IMU: unrecognized firmware identity {bytes:02x?}"
+                    )));
+                }
+            };
+            tracing::info!(
+                firmware = name,
+                gyro_degrees_per_count = scale,
+                "identified B1 wire format"
+            );
+            Ok(scale)
+        });
+        match result {
+            // Some ID-200 firmware rate-limits reads. Fetch its first sample next tick.
+            Ok(scale) => {
+                *detected = Some(scale);
+                false
+            }
+            Err(err) => {
+                self.observe(Err(err), now);
+                false
+            }
+        }
+    }
+
     /// Reject a bad transaction immediately, retaining the last value only for diagnostics.
     pub fn observe(&mut self, frame: Result<Frame>, now: Instant) {
         let result = frame.and_then(|frame| self.accept(frame, now));
         if let Err(error) = result {
+            if let GyroScale::B1 { detected, .. } = &mut self.gyro {
+                *detected = None;
+            }
             if self.sample.ready
                 || self.sample.stale.run == 0
                 || self.sample.stale.run.is_multiple_of(500)
@@ -104,7 +197,17 @@ impl ImuDxl {
         if frame.status & 1 != 0 {
             return Err(IoError::Bus("IMU-DXL: fusion not ready".into()));
         }
-        let data = decode(&frame.core, self.mount, self.gyro_degrees_per_count)?;
+        let scale = match self.gyro {
+            GyroScale::Fixed(scale)
+            | GyroScale::B1 {
+                detected: Some(scale),
+                ..
+            } => scale,
+            GyroScale::B1 { detected: None, .. } => {
+                return Err(IoError::Bus("B1 IMU firmware identity required".into()));
+            }
+        };
+        let data = decode(&frame.core, self.mount, scale)?;
         if let Some(sequence) = frame.sequence {
             if self.last_sequence == Some(sequence) {
                 if self
@@ -187,7 +290,7 @@ mod tests {
                 for sign in [-1i16, 1] {
                     let mut core = [0; 12];
                     core[axis * 2..axis * 2 + 2].copy_from_slice(&(sign * 164).to_le_bytes());
-                    let scale = model.gyro_degrees_per_count();
+                    let scale = MD1030_SCALE;
                     let data = decode(&core, model.mount_wxyz(), scale).unwrap();
                     for (got, want) in data.gyro.into_iter().zip(expected) {
                         assert!(
@@ -208,7 +311,7 @@ mod tests {
             (ImuModel::QingmuB1, [0.0, 0.0, -1.0]),
         ] {
             let mount = model.mount_wxyz();
-            let data = decode(&[0; 12], mount, model.gyro_degrees_per_count()).unwrap();
+            let data = decode(&[0; 12], mount, MD1030_SCALE).unwrap();
             let expected_quat = [mount[0], -mount[1], -mount[2], -mount[3]];
             let dot = data
                 .quat
@@ -264,7 +367,7 @@ mod tests {
             for (axis, bits) in xyz.into_iter().enumerate() {
                 core[6 + axis * 2..8 + axis * 2].copy_from_slice(&bits.to_le_bytes());
             }
-            let data = decode(&core, model.mount_wxyz(), model.gyro_degrees_per_count()).unwrap();
+            let data = decode(&core, model.mount_wxyz(), MD1030_SCALE).unwrap();
             assert!(data.quat[0].abs() > 0.999);
             for (got, want) in data.gravity.into_iter().zip([0.0, 0.0, -1.0]) {
                 assert!((got - want).abs() < 0.05);
@@ -301,43 +404,11 @@ mod tests {
     }
 
     #[test]
-    fn b1_observed_frames_use_00175_degrees_per_count_on_all_signed_axes() {
-        use robotd_params::ImuModel;
-        let model = ImuModel::QingmuB1;
-        for raw in [0i16, 1, -1, 1000, -1000, i16::MIN, i16::MAX] {
-            let now = Instant::now();
-            let mut imu = ImuDxl::new(
-                model.mount_wxyz(),
-                Duration::from_millis(100),
-                model.gyro_degrees_per_count(),
-            )
-            .unwrap();
-            let mut block = [0u8; 15];
-            for axis in 0..3 {
-                block[axis * 2..axis * 2 + 2].copy_from_slice(&raw.to_le_bytes());
-            }
-            imu.observe(Frame::feetech(&block), now);
-            let sample = imu.sample(now);
-            assert!(sample.ready);
-            let expected = f64::from(raw) * 0.0175 * std::f64::consts::PI / 180.0;
-            for (got, want) in sample
-                .data
-                .gyro
-                .into_iter()
-                .zip([-expected, -expected, expected])
-            {
-                assert!((got - want).abs() < 1e-10, "raw={raw}: {got} != {want}");
-            }
-        }
-    }
-
-    #[test]
     fn model_scale_changes_gyro_only_not_orientation_or_gravity() {
-        use robotd_params::ImuModel;
         let mut core = [0u8; 12];
         core[..2].copy_from_slice(&1000i16.to_le_bytes());
-        let a1 = decode(&core, IDENTITY, ImuModel::QingmuA1.gyro_degrees_per_count()).unwrap();
-        let b1 = decode(&core, IDENTITY, ImuModel::QingmuB1.gyro_degrees_per_count()).unwrap();
+        let a1 = decode(&core, IDENTITY, MD1030_SCALE).unwrap();
+        let b1 = decode(&core, IDENTITY, FT6_SCALE).unwrap();
         assert!((a1.gyro[0] - (1000.0f64 / 16.4).to_radians()).abs() < 1e-10);
         assert!((b1.gyro[0] - 17.5f64.to_radians()).abs() < 1e-10);
         assert_eq!(a1.quat, b1.quat);

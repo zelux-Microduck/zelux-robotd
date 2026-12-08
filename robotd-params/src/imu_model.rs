@@ -10,14 +10,6 @@ pub enum ImuModel {
 }
 
 impl ImuModel {
-    /// Degrees/second per signed raw count; mounting is an independent transform.
-    pub const fn gyro_degrees_per_count(self) -> f64 {
-        match self {
-            Self::QingmuA1 => 1.0 / 16.4,
-            Self::QingmuB1 => 0.0175,
-        }
-    }
-
     pub const fn id(self) -> &'static str {
         match self {
             Self::QingmuA1 => "qingmu-a1",
@@ -66,12 +58,6 @@ mod tests {
             model: Some(ImuModel::QingmuA1),
             ..BusImu::default()
         }
-    }
-
-    #[test]
-    fn models_have_independent_gyro_scales() {
-        assert_eq!(ImuModel::QingmuA1.gyro_degrees_per_count(), 1.0 / 16.4);
-        assert_eq!(ImuModel::QingmuB1.gyro_degrees_per_count(), 0.0175);
     }
 
     #[test]

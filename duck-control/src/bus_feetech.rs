@@ -277,15 +277,25 @@ impl FeetechIo {
         Ok(())
     }
 
+    pub(crate) fn install_imu_dxl(&mut self, adapter: ImuDxl) {
+        self.imu_dxl = Some(adapter);
+    }
+
     fn poll_imu_dxl(&mut self) -> Option<ImuData> {
-        self.imu_dxl.as_ref()?;
+        let imu = self.imu_dxl.as_mut()?;
         let started = std::time::Instant::now();
+        if !imu.prepare_feetech(started, |id, address, length| {
+            self.controller
+                .read_raw_data(id, address, length)
+                .map_err(|e| IoError::Bus(format!("IMU-DXL identity read: {e}")))
+        }) {
+            return Some(imu.sample(started).data);
+        }
         let frame = imu_dxl::transaction::feetech(|ids, address, length| {
             self.controller
                 .sync_read_raw_data(ids, address, length)
                 .map_err(|e| IoError::Bus(format!("IMU-DXL Feetech read: {e}")))
         });
-        let imu = self.imu_dxl.as_mut().expect("enabled above");
         let now = std::time::Instant::now();
         // Conservatively age the sample from request start, not transaction end.
         imu.observe(frame, started);

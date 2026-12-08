@@ -84,6 +84,10 @@ impl AnyBus {
         each!(self, io => io.enable_imu_dxl(mount, max_age, gyro_degrees_per_count))
     }
 
+    pub fn install_imu_dxl(&mut self, adapter: crate::imu_dxl::ImuDxl) {
+        each!(self, io => io.install_imu_dxl(adapter))
+    }
+
     pub fn protocol_name(&self) -> &'static str {
         match self {
             Self::Dynamixel(_) => BusProtocol::DYNAMIXEL2,

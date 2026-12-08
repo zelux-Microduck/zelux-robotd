@@ -124,11 +124,14 @@ impl DynamixelIo {
         max_age: Duration,
         gyro_degrees_per_count: f64,
     ) -> Result<()> {
-        let adapter = ImuDxl::new(mount, max_age, gyro_degrees_per_count)?;
+        self.install_imu_dxl(ImuDxl::new(mount, max_age, gyro_degrees_per_count)?);
+        Ok(())
+    }
+
+    pub(crate) fn install_imu_dxl(&mut self, adapter: ImuDxl) {
         self.embedded_imu = false;
         self.ids = dynamixel_read_ids(false);
         self.imu_dxl = Some(adapter);
-        Ok(())
     }
 
     fn poll_imu_dxl(&mut self) -> Option<crate::imu::ImuData> {

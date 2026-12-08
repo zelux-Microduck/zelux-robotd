@@ -1348,9 +1348,7 @@ fn spawn_control_thread(
                     return;
                 }
             };
-            let gyro_degrees_per_count = params.bus.imu.model
-                .unwrap_or(params::ImuModel::QingmuA1).gyro_degrees_per_count();
-            if params.bus.imu.source == params::ImuSourceKind::ImuDxl {
+            let adapter = if params.bus.imu.source == params::ImuSourceKind::ImuDxl {
                 let mount = match params.bus.imu.resolve_mount(params.bus.protocol) {
                     Ok(mount) => mount,
                     Err(error) => {
@@ -1358,39 +1356,36 @@ fn spawn_control_thread(
                         return;
                     }
                 };
-                if let Err(error) = duck_control::imu_dxl::ImuDxl::new(
-                    mount,
-                    Duration::from_millis(params.bus.imu.max_age_ms),
-                    gyro_degrees_per_count,
-                ) {
-                    tracing::error!(%error, "invalid IMU-DXL configuration; bus remains unopened");
-                    return;
+                use duck_control::imu_dxl::ImuDxl;
+                let max_age = Duration::from_millis(params.bus.imu.max_age_ms);
+                let imu = match params.bus.imu.model {
+                    Some(params::ImuModel::QingmuB1) => ImuDxl::b1(mount, max_age),
+                    Some(params::ImuModel::QingmuA1) | None => ImuDxl::md1030(mount, max_age),
+                };
+                match imu {
+                    Ok(imu) => Some(imu),
+                    Err(error) => {
+                        tracing::error!(%error, "invalid IMU-DXL configuration; bus remains unopened");
+                        return;
+                    }
                 }
-            }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let _ = adapter;
             let embedded_imu = params.bus.imu.source == params::ImuSourceKind::Embedded;
             runtime.block_on(async move {
                 if let Some(io) = open_bus_waiting(&port, &protocol, embedded_imu, &state).await {
                     #[cfg(target_os = "linux")]
                     let mut io = io;
                     #[cfg(target_os = "linux")]
-                    if params.bus.imu.source == params::ImuSourceKind::ImuDxl {
-                        let mount = match params.bus.imu.resolve_mount(params.bus.protocol) {
-                            Ok(mount) => mount,
-                            Err(error) => {
-                                tracing::error!(%error, "invalid IMU model/mount; no control loop");
-                                return;
-                            }
-                        };
-                        if let Err(error) = io.enable_imu_dxl(mount, Duration::from_millis(params.bus.imu.max_age_ms), gyro_degrees_per_count) {
-                            tracing::error!(%error, "invalid IMU-DXL configuration; no control loop");
-                            return;
-                        }
+                    if let Some(adapter) = adapter {
+                        io.install_imu_dxl(adapter);
                         tracing::info!(
                             driver = duck_control::imu_dxl::DRIVER_ID,
                             model = params.bus.imu.model.map_or("legacy-explicit", |m| m.id()),
                             mount_profile = params.bus.imu.model.map_or("legacy-explicit", |m| m.mount_profile()),
-                            gyro_degrees_per_count,
-                            ?mount,
                             "IMU-DXL uses sole motor-bus controller"
                         );
                     }
