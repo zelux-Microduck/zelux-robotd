@@ -311,6 +311,7 @@ fn center_profile_uses_mirrored_runtime_ids_and_reports_mixed_models_without_bus
         serde_json::json!({"id": 10, "name": "left_hip_yaw"})
     );
     assert_eq!(profile["layout_id"], "microduck-15");
+    assert_eq!(profile["register_map"], "feetech-sts-hd1910/v1");
     assert_eq!(profile["profile_id"], "feetech-hd1910");
     for known in [true, false] {
         let bytes = on_bus(vec![], |bus| {
@@ -321,6 +322,7 @@ fn center_profile_uses_mirrored_runtime_ids_and_reports_mixed_models_without_bus
         .unwrap();
         let mixed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(mixed["layout_id"].is_null());
+        assert_eq!(mixed.get("register_map"), Some(&serde_json::Value::Null));
         assert_eq!(mixed["capabilities"]["center"], known);
         assert_eq!(mixed["capabilities"]["restore"], known);
         assert_eq!(mixed["capabilities"]["read"], true);
