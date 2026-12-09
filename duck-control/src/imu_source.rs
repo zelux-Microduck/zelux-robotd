@@ -399,6 +399,13 @@ impl<B: RobotIo, S: ImuSource> RobotIo for SplitImuIo<B, S> {
         self.bus.write(targets)
     }
 
+    fn write_with_receipt(
+        &mut self,
+        targets: &JointTargets,
+    ) -> Result<Option<crate::io::JointWriteReceipt>> {
+        self.bus.write_with_receipt(targets)
+    }
+
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         self.bus.set_gain(kp)
     }

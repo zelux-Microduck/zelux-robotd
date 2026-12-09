@@ -21,6 +21,10 @@ use std::sync::{Arc, Mutex};
 /// how a "switch to walking" request becomes a no-op.
 pub const MODE_NONE: u8 = u8::MAX;
 
+const DRIVE_DISABLED: u8 = 0;
+const DRIVE_ENABLED: u8 = 1;
+const DRIVE_PARKING: u8 = 2;
+
 /// Encodings for [`Intents::power`]. An `AtomicU8` rather than two bools, so "init" and "relax"
 /// cannot both be pending — they are alternatives, and the last one asked for wins.
 const POWER_NONE: u8 = 0;
@@ -144,8 +148,8 @@ pub struct Intents {
     /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
     /// the pose — a mouth left open by a dead client is exactly what the prototype does.
     mouth: std::sync::atomic::AtomicU64,
-    /// Whether the policy should drive. Discrete, so a plain flag rather than a slot.
-    enabled: AtomicBool,
+    /// A single command level keeps park mutually exclusive with enable and relax.
+    drive: AtomicU8,
     /// A pending `robot.init` / `robot.relax`, as [`PowerRequest`].
     ///
     /// A request rather than a flag, and taken rather than read: powering the joints is an *edge*,
@@ -274,7 +278,7 @@ impl Intents {
             }),
             pose: ArcSwap::from_pointee(PoseIntent::default()),
             mouth: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
-            enabled: AtomicBool::new(false),
+            drive: AtomicU8::new(DRIVE_DISABLED),
             power: AtomicU8::new(POWER_NONE),
             theremin: AtomicU8::new(THEREMIN_NONE),
             chorale: AtomicU8::new(THEREMIN_NONE),
@@ -458,17 +462,46 @@ impl Intents {
     }
 
     pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::Relaxed);
+        self.drive.store(
+            if on { DRIVE_ENABLED } else { DRIVE_DISABLED },
+            Ordering::Release,
+        );
     }
 
     /// The current enable state — what `robot.enable`'s `toggle` flips. The loop reads its
     /// copy through [`Self::snapshot`]; this is for the IPC side, which owns the toggle.
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.drive.load(Ordering::Acquire) == DRIVE_ENABLED
+    }
+
+    /// Park is a transition from an explicitly enabled policy, never an init or a torque command.
+    pub fn request_park(&self) -> bool {
+        self.drive
+            .compare_exchange(
+                DRIVE_ENABLED,
+                DRIVE_PARKING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn parking(&self) -> bool {
+        self.drive.load(Ordering::Acquire) == DRIVE_PARKING
+    }
+
+    pub fn cancel_park(&self) {
+        let _ = self.drive.compare_exchange(
+            DRIVE_PARKING,
+            DRIVE_DISABLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Ask the loop to power the joints and stand up.
     pub fn request_init(&self) {
+        self.cancel_park();
         self.power.store(POWER_INIT, Ordering::Relaxed);
     }
 
@@ -478,7 +511,7 @@ impl Intents {
     /// Ask the loop to reboot these servos (empty = all). Clears `enabled` for the same reason
     /// [`Self::request_relax`] does: the robot comes back up when someone asks, not mid-reboot.
     pub fn request_reboot_motors(&self, ids: Vec<u8>) {
-        self.enabled.store(false, Ordering::Relaxed);
+        self.set_enabled(false);
         if let Ok(mut slot) = self.reboot_motors.lock() {
             *slot = Some(ids);
         }
@@ -495,7 +528,7 @@ impl Intents {
 
     /// keep driving, and leaving that flag set would have the next tick bring it straight back up.
     pub fn request_relax(&self) {
-        self.enabled.store(false, Ordering::Relaxed);
+        self.set_enabled(false);
         self.power.store(POWER_RELAX, Ordering::Relaxed);
     }
 
@@ -587,7 +620,7 @@ impl Intents {
                 body: BodyPose::default(),
             },
             twist_age: Duration::from_micros(now.saturating_sub(twist.at_us)),
-            enabled: self.enabled.load(Ordering::Relaxed),
+            enabled: self.enabled(),
             pose,
             mouth: f64::from_bits(self.mouth.load(std::sync::atomic::Ordering::Relaxed)),
         }

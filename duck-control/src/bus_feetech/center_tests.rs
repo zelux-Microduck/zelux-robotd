@@ -69,22 +69,68 @@ fn on_bus(
             "unexpected servo command"
         );
     });
-    let mut bus = FeetechIo {
+    let mut bus = test_bus(host, FeetechConfig::default());
+    let result = operation(&mut bus);
+    finish.send(()).unwrap();
+    responder.join().unwrap();
+    result
+}
+
+fn test_bus(host: serialport::TTYPort, config: FeetechConfig) -> FeetechIo {
+    FeetechIo {
         controller: Sts3215Controller::new()
             .with_protocol_v1()
             .with_serial_port(Box::new(host)),
-        config: FeetechConfig::default(),
+        config,
         studio_hd1910: [true; NUM_JOINTS],
         speed_steps_per_count: 1.0,
         last_slow: None,
         imu_dxl: None,
         native: Default::default(),
+        clamps_total: 0,
         last_slow_at: None,
-    };
-    let result = operation(&mut bus);
-    finish.send(()).unwrap();
-    responder.join().unwrap();
-    result
+    }
+}
+
+#[test]
+fn native_receipt_matches_broadcast_counts_with_mirrored_legs_and_only_commits_on_success() {
+    let (mut peer, host) = serialport::TTYPort::pair().unwrap();
+    peer.set_timeout(Duration::from_secs(2)).unwrap();
+    let mut directions = [1; NUM_JOINTS];
+    directions[11] = -1;
+    let config = FeetechConfig::new(0.16, &directions)
+        .unwrap()
+        .with_leg_mapping(true)
+        .with_hd1910_limits(&std::collections::BTreeMap::from([(
+            "left_hip_roll".into(),
+            [-14.0, 20.0],
+        )]))
+        .unwrap();
+    let mut bus = test_bus(host, config);
+    let mut goal = JointTargets::new([0.0; NUM_JOINTS]);
+    goal.positions[1] = (-50_f64).to_radians();
+    let receipt = bus.write_with_receipt(&goal).unwrap().unwrap();
+    let mut frame = [0; 8 + 7 * NUM_JOINTS];
+    peer.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame[..3], &[0xff, 0xff, 0xfe]);
+    assert_eq!(&frame[4..7], &[0x83, GOAL_POSITION_ADDR, 6]);
+    for (i, row) in frame[7..frame.len() - 1].chunks_exact(7).enumerate() {
+        let raw = u16::from_le_bytes([row[1], row[2]]);
+        assert_eq!(row[0], bus.config.joint_ids[i]);
+        assert_eq!(
+            raw_to_rad(raw, bus.config.directions[i]),
+            receipt.positions[i]
+        );
+        assert_eq!(&row[3..], &[0; 4]);
+    }
+    assert_eq!(bus.config.joint_ids[1], 11);
+    assert_eq!(bus.config.directions[1], -1.0);
+    assert!((-14.0..-13.9).contains(&receipt.positions[1].to_degrees()));
+    assert!(receipt.clamped[1]);
+    assert_eq!(receipt.clamps_total, 1);
+    drop(peer);
+    assert!(bus.write_with_receipt(&goal).is_err());
+    assert_eq!(bus.clamps_total, 1);
 }
 
 fn center_with(preview: u16, offset: i16, exchanges: Vec<Exchange>) -> Result<Vec<u8>> {

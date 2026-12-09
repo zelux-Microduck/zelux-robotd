@@ -130,6 +130,13 @@ impl RobotIo for AnyBus {
         each!(self, io => io.write(targets))
     }
 
+    fn write_with_receipt(
+        &mut self,
+        targets: &JointTargets,
+    ) -> Result<Option<crate::io::JointWriteReceipt>> {
+        each!(self, io => io.write_with_receipt(targets))
+    }
+
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         each!(self, io => io.set_gain(kp))
     }

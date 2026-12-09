@@ -1119,6 +1119,7 @@ name = "duck-control"
 version = "0.15.0"
 dependencies = [
  "duck-ipc-proto",
+ "kinematics",
  "libloading 0.8.9",
  "ort",
  "robotd-params",

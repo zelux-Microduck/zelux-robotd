@@ -34,6 +34,40 @@ loop without ever being able to block it.
 Studio servo calibration is brokered through `robotd` IPC; the Device Agent must not open the
 servo UART. See the [Studio servo-session contract](servo-studio-session.md).
 
+For native HD1910 profiles, the final position write uses the alpha MJCF joint ranges and
+the control model's mouth travel. To narrow them to the measured travel of an assembled
+robot, add a `[bus.feetech.measured_limits_deg]` table to `robotd.toml`. Each key is a logical
+joint name such as `right_ankle`, with a two-element array of lower and upper angles in model
+degrees. Unlisted joints use their model ranges. A wider measurement never expands the
+model range. Startup rejects unknown names, reversed or disjoint ranges, and ranges without
+a representable encoder count. The driver rounds endpoints inward and maps through the
+configured direction and the existing center. A successful broadcast reports its encoded
+joint goals and which axes reached a limit. Servo feedback measures the actual response.
+
+During ordinary HD1910 walking, including zero twist, the ten leg goals advance from the
+last successful write by at most one period's travel before encoder rounding. The initial
+anchor is fresh feedback. At 50 Hz the default budget is 13.56 degrees per leg and tick. This command ceiling uses
+the HD-1910-C001's 113 rpm no-load rating at 7.4 V as a starting point. Loaded tracking
+and stability require measurement on the assembled robot.
+
+In `[safety.hd1910_walk.max_velocity_deg_s]`, a logical leg joint name can override its
+goal rate in degrees per second. For a measured sustained-error cutoff, set
+`tracking_duration_ms` under `[safety.hd1910_walk]` and the tolerance for each monitored
+joint under `[safety.hd1910_walk.max_tracking_error_deg]`. With no measured tolerances
+the daemon records tracking errors and leaves the cutoff unconfigured. It compares fresh
+feedback with the preceding wire goal. A sensor gap or failed write interrupts the timer.
+A trip disables walking, holds the measured pose and requires explicit intervention.
+
+`robotctl walk-trace --json` reads up to the last 250 walking/pause cycles (five seconds
+at 50 Hz) from the daemon. Time is monotonic in nanoseconds. Positions and goals are
+model radians; bit `i` in a limit mask corresponds to `joint_names[i]`. Each frame carries
+the requested goal, previous and current successfully encoded goals, fresh feedback,
+the rate and range masks and IMU readiness. A missing receipt is represented by null.
+For paged readers, `robot.walkTrace` accepts an optional exclusive `before_ns` cursor
+and a page size of 1–16. The oldest timestamp on a page selects the preceding page.
+Sampling uses a nonblocking buffer. Inspect timestamps for missed cycles. The CLI flags
+an incomplete export if newer frames evict the oldest page while reading.
+
 The fifteen servos share one UART. In the default configuration, `robotd` does not address an
 IMU on that UART; it reads orientation from the device-driver process. The old board can still
 be attached to the UART when `bus.imu.source = "embedded"` is explicitly selected:

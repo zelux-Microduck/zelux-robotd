@@ -22,6 +22,7 @@ mod chorale;
 mod control;
 mod intents;
 mod params;
+mod park;
 mod servo_maintenance;
 mod soc;
 mod sound;
@@ -614,6 +615,7 @@ struct RobotState {
     /// nothing alike to whoever is deciding whether to charge the robot.
     battery_v: AtomicU64,
     execution: ArcSwapOption<proto::ExecutionHealth>,
+    walk_trace: Mutex<trial_safety::WalkTrace>,
     battery_raw_v: AtomicU64,
     battery_sample_us: AtomicU64,
     /// Hottest servo of the last thermal sample: temperature as `f64::to_bits`, and which
@@ -829,6 +831,7 @@ impl RobotState {
             startup_bus_failures: AtomicU32::new(0),
             battery_v: AtomicU64::new(0),
             execution: ArcSwapOption::empty(),
+            walk_trace: Mutex::new(trial_safety::WalkTrace::default()),
             battery_raw_v: AtomicU64::new(0),
             battery_sample_us: AtomicU64::new(0),
             motor_max_c: AtomicU64::new(0),
@@ -1485,7 +1488,9 @@ fn bus_protocol(bus: &params::Bus, profile: params::PolicyProfile) -> Result<Bus
         params::BusProtocol::FeetechSts => BusProtocol::FeetechSts({
             let mut config = FeetechConfig::new(bus.feetech.p_scale, &bus.feetech.directions)?
                 .with_leg_mapping(bus.feetech.leg_ids_mirrored);
-            config.hd1910_native = profile.is_hd1910();
+            if profile.is_hd1910() {
+                config = config.with_hd1910_limits(&bus.feetech.measured_limits_deg)?;
+            }
             config
         }),
     })
@@ -2056,6 +2061,11 @@ async fn control_loop<T: RobotIo>(
         intents.set_enabled(false);
     }
     let mut trial_previous_target = DEFAULT_POSITION;
+    let mut walk_guard = trial_safety::WalkGuard::default();
+    let walk_limits = hd1910_walk_limits(&params.safety.hd1910_walk);
+    let mut last_issued: Option<[f64; NUM_JOINTS]> = None;
+    let mut recording_walk = false;
+    let mut parking: Option<park::Park> = None;
     let mut trial_activation: Option<(Instant, [f64; NUM_JOINTS])> = None;
     let mut trial_fault: Option<String> = None;
     let mut trial_homed = false;
@@ -3373,11 +3383,13 @@ async fn control_loop<T: RobotIo>(
                         controller.reset();
                     }
                 }
-                // A deliberate stop returns to the home pose — the prototype's Start-off
-                // ("policy DISABLED - returning to default pose"). Commanded directly, no
-                // ramp: the servos do the travel at their own speed, and the robot is
-                // standing at home when Start next hands it to the policy.
-                hold = DEFAULT_POSITION;
+                // Native Start-off uses HOME. HD1910 disable/EOF holds the measured
+                // pose; only an explicit driver-owned park may move on from this hold.
+                hold = if trial {
+                    coast.known_positions(hold)
+                } else {
+                    DEFAULT_POSITION
+                };
             } else {
                 // Any other stop — IMU cooling, a blind bus, the armed fall gate — freezes
                 // where the robot *is*, from the last sample that arrived. Captured once,
@@ -3391,6 +3403,51 @@ async fn control_loop<T: RobotIo>(
         }
         was_driving = driving;
 
+        if trial && !snapshot.enabled && intents.parking() {
+            // The owner explicitly stopped. No torque operation is permitted on this
+            // path, and no delayed HOME is retained if the sensors or session change.
+            let available = bringup == Bringup::Ready
+                && trial_fault.is_none()
+                && !in_limp_fall
+                && !powered_off
+                && !state.servo_session_active.load(Ordering::Acquire)
+                && shutdown_sit.is_none()
+                && !safety.fallen()
+                && imu_warm
+                && safety.imu_stale().run == 0
+                && safety.execution_status().is_some_and(|driver| driver.armed);
+            let measured = coast.known_positions(hold);
+            trial_homed = false;
+            state.homed.store(false, Ordering::Release);
+            let step = if available {
+                parking
+                    .get_or_insert_with(|| park::Park::new(tick_start, measured))
+                    .step(tick_start, fresh.as_ref())
+            } else {
+                park::Step::Abort(
+                    "parking interrupted; check feedback and upright posture before initialization",
+                )
+            };
+            match step {
+                park::Step::Holding(target) => hold = target,
+                park::Step::Home => {
+                    hold = DEFAULT_POSITION;
+                    trial_homed = true;
+                    state.homed.store(true, Ordering::Release);
+                    intents.cancel_park();
+                    parking = None;
+                }
+                park::Step::Abort(reason) => {
+                    hold = measured;
+                    trial_fault.get_or_insert_with(|| reason.to_owned());
+                    intents.cancel_park();
+                    parking = None;
+                }
+            }
+        } else if parking.take().is_some() {
+            hold = coast.known_positions(hold);
+        }
+
         // Voltage adaptation: the servos' effective kP tracks their supply, so scaling the
         // action by (nominal / measured) holds the robot's response steady as the pack
         // sags. The EMA is clamped to a plausible band so a bad reading cannot become a
@@ -3401,7 +3458,6 @@ async fn control_loop<T: RobotIo>(
             1.0
         };
 
-        let feedback_target = trial_previous_target;
         let (mut targets, gain, moving, policy_label) = match (driving, sensors.as_ref()) {
             // The limp-fall sequence, before anything else — `driving` is false throughout,
             // so without this it would fall through to the hold branch and the robot would
@@ -3517,6 +3573,7 @@ async fn control_loop<T: RobotIo>(
             {
                 (target, policy_cfg.gain, true, "homing_confirm".into())
             }
+            _ if parking.is_some() => (hold, policy_cfg.gain, true, "parking".into()),
             _ => (hold, policy_cfg.gain, false, "held".into()),
         };
         state.moving.store(moving, Ordering::Relaxed);
@@ -3702,30 +3759,35 @@ async fn control_loop<T: RobotIo>(
                 duck_control::model::mouth_target(snapshot.mouth);
         }
 
-        // Compare fresh feedback with the PREVIOUS command, not the command computed
-        // from that feedback on this tick. Report only; a tracking error alone is not
-        // evidence that increasing gain or changing the hardware contract is safe.
-        if trial
+        let walking = trial && driving && policy_label == "walk";
+        // Keep a pause due to bad sensor data in the trace, but preserve the last
+        // recording when the operator stops, relaxes, or starts another skill.
+        recording_walk = walking
+            || (recording_walk
+                && snapshot.enabled
+                && !driving
+                && bringup == Bringup::Ready
+                && !in_limp_fall);
+        if !walking {
+            walk_guard.reset();
+        }
+        let t_ns = tick_start
+            .saturating_duration_since(state.started)
+            .as_nanos() as u64;
+        let report_tracking = trial
             && driving
             && fresh.is_some()
-            && tick_start.duration_since(trial_tracking_report_at) >= Duration::from_secs(1)
-        {
-            trial_tracking_report_at = tick_start;
-            if let Some(measured) = sensors.as_ref() {
-                let errors = trial_safety::tracking_errors(&feedback_target, &measured.positions);
-                tracing::info!(
-                    requested = ?snapshot.command.twist,
-                    applied = ?command.twist,
-                    previous_targets = ?feedback_target,
-                    targets = ?targets,
-                    positions = ?measured.positions,
-                    errors_rad = ?errors,
-                    joint_ids = ?duck_control::model::joint_ids(state.leg_ids_mirrored),
-                    policy = %policy_label,
-                    "trial joint tracking diagnostic; errors are not a hardware diagnosis"
-                );
-            }
-        }
+            && tick_start.duration_since(trial_tracking_report_at) >= Duration::from_secs(1);
+        let mut walk_frame = (recording_walk || report_tracking).then(|| trial_safety::WalkFrame {
+            t_ns,
+            imu_ready: imu_warm,
+            requested_twist: snapshot.command.twist,
+            applied_twist: command.twist,
+            requested: targets,
+            previous_issued: last_issued,
+            feedback: fresh.as_ref().map(|sample| sample.positions),
+            ..Default::default()
+        });
 
         // Studio maintenance is executed only by the bus-owning control loop.
         let mut maintenance_command_executed = false;
@@ -3842,17 +3904,92 @@ async fn control_loop<T: RobotIo>(
                     trial_fault = Some(format!("final target envelope exceeded: {detail}"));
                     targets = coast.known_positions(hold);
                 }
+                if walking
+                    && intents.enabled()
+                    && let Some(frame) = walk_frame.as_mut()
+                {
+                    match walk_guard.prepare(
+                        t_ns,
+                        period,
+                        frame.feedback.as_ref(),
+                        last_issued.as_ref(),
+                        &targets,
+                        &walk_limits,
+                    ) {
+                        Ok(step) => {
+                            targets = step.targets;
+                            frame.rate_limited_mask = step.rate_limited_mask;
+                        }
+                        Err(fault) => {
+                            // Leave the policy explicitly disabled. A fault is not a park
+                            // request: do not pull a sagging or fallen robot back to HOME.
+                            intents.set_enabled(false);
+                            hold = coast.known_positions(hold);
+                            targets = hold;
+                            frame.violation = Some(fault);
+                            trial_fault = Some(fault.to_string());
+                            tracing::error!(%fault, "walk protection stopped the policy");
+                        }
+                    }
+                }
                 match safety.apply(targets, hold, gain) {
                     Ok(applied) => {
-                        if trial && driving {
-                            trial_previous_target = targets;
+                        if trial {
+                            if let Some(receipt) = applied.written {
+                                last_issued = Some(receipt.positions);
+                                trial_previous_target = receipt.positions;
+                                if let Some(frame) = walk_frame.as_mut() {
+                                    frame.issued = Some(receipt.positions);
+                                    frame.clamps_total = Some(receipt.clamps_total);
+                                    for (axis, clamped) in receipt.clamped.iter().enumerate() {
+                                        if *clamped {
+                                            frame.range_limited_mask |= 1 << axis;
+                                        }
+                                    }
+                                }
+                            } else {
+                                last_issued = None;
+                                walk_guard.interrupt_tracking();
+                            }
                         }
                         limits.extend(applied.limits);
                     }
                     // A failed transaction leaves the last goal in place. Retry next tick,
                     // rather than turning a transport hiccup into a latched policy fault.
-                    Err(e) => tracing::warn!(error = %e, "bus write failed"),
+                    Err(e) => {
+                        walk_guard.interrupt_tracking();
+                        if parking.take().is_some() {
+                            intents.cancel_park();
+                            hold = coast.known_positions(hold);
+                            trial_fault = Some(format!("parking write failed: {e}"));
+                        }
+                        tracing::warn!(error = %e, "bus write failed");
+                    }
                 }
+            }
+        }
+
+        if maintenance_was_active || maintenance_command_executed || maintenance_before_intents {
+            walk_guard.reset();
+            last_issued = None;
+            recording_walk = false;
+        } else if let Some(frame) = walk_frame {
+            if report_tracking
+                && let (Some(previous), Some(feedback)) = (frame.previous_issued, frame.feedback)
+            {
+                trial_tracking_report_at = tick_start;
+                let errors = trial_safety::tracking_errors(&previous, &feedback);
+                tracing::info!(
+                    requested = ?frame.requested_twist, applied = ?frame.applied_twist,
+                    previous_targets = ?previous, targets = ?frame.requested, issued = ?frame.issued,
+                    positions = ?feedback, errors_rad = ?errors,
+                    joint_ids = ?duck_control::model::joint_ids(state.leg_ids_mirrored),
+                    policy = %policy_label, "trial joint tracking diagnostic; errors are not a hardware diagnosis"
+                );
+            }
+            // Diagnostics must never delay a bus tick behind an RPC reader.
+            if recording_walk && let Ok(mut trace) = state.walk_trace.try_lock() {
+                trace.push(frame);
             }
         }
 
@@ -3869,6 +4006,8 @@ async fn control_loop<T: RobotIo>(
                     "fault"
                 } else if intents.enabled() {
                     "policy"
+                } else if parking.is_some() {
+                    "parking"
                 } else if bringup == Bringup::Ready {
                     "holding"
                 } else if matches!(bringup, Bringup::Homing { .. }) {
@@ -4051,6 +4190,28 @@ impl Coast {
 /// 20 ms bus hiccup it is itself the discontinuity the reset exists to prevent.
 fn reset_on_resume(stopped_at: Option<Instant>, now: Instant) -> bool {
     stopped_at.is_none_or(|since| now.duration_since(since) >= RESET_AFTER_PAUSE)
+}
+
+fn hd1910_walk_limits(config: &params::WalkProtection) -> trial_safety::WalkLimits {
+    let mut limits = trial_safety::WalkLimits {
+        tracking_duration: Duration::from_millis(config.tracking_duration_ms.unwrap_or(0)),
+        ..Default::default()
+    };
+    for (i, name) in duck_control::JOINT_NAMES.iter().copied().enumerate() {
+        if params::WalkProtection::is_leg(name) {
+            let rate = config
+                .max_velocity_deg_s
+                .get(name)
+                .copied()
+                .unwrap_or(params::WalkProtection::DEFAULT_LEG_RATE_DEG_S);
+            limits.max_velocity_rad_s[i] = Some(rate.to_radians());
+            limits.max_tracking_error_rad[i] = config
+                .max_tracking_error_deg
+                .get(name)
+                .map(|v| v.to_radians());
+        }
+    }
+    limits
 }
 
 /// Whether a voice bank has anything to play. One directory walk at startup: the bank is a
@@ -6062,6 +6223,7 @@ fn is_driver_control_call(call: &proto::Call) -> bool {
             | proto::Call::RobotMouth(_)
             | proto::Call::RobotLook(_)
             | proto::Call::RobotStop
+            | proto::Call::RobotPark
             | proto::Call::RobotEnable(_)
             | proto::Call::RobotInit
             | proto::Call::RobotDo(_)
@@ -6070,6 +6232,7 @@ fn is_driver_control_call(call: &proto::Call) -> bool {
 }
 
 fn take_driver_session(lease: &mut DriverLease, peer: &str, intents: &Intents) {
+    intents.cancel_park();
     if lease.owner.as_deref() != Some(peer) {
         if let Some(previous) = lease.owner.replace(peer.to_owned()) {
             lease.revoked.insert(previous);
@@ -6171,6 +6334,7 @@ fn servo_maintenance_blocks(call: &proto::Call) -> bool {
             | proto::Call::RobotMouth(_)
             | proto::Call::RobotLook(_)
             | proto::Call::RobotStop
+            | proto::Call::RobotPark
             | proto::Call::RobotSound(_)
             | proto::Call::RobotTheremin(_)
             | proto::Call::RobotChorale(_)
@@ -6626,6 +6790,32 @@ fn dispatch_with_peer(
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
+        proto::Call::RobotPark => {
+            let owner = driver_guard
+                .as_ref()
+                .and_then(|lease| lease.owner.as_deref());
+            if owner.is_none() || owner != peer {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(
+                        proto::code::PERMISSION_DENIED,
+                        "parking requires the active driver session",
+                    ),
+                );
+            }
+            if !state.trial_profile {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused("guarded parking requires an HD1910 profile"),
+                );
+            }
+            intents.stop();
+            if intents.request_park() {
+                state.homed.store(false, Ordering::Release);
+            }
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+
         // A refusal here is a normal answer with a reason, not an error: the client asked
         // something reasonable and the daemon declined. Gravity is never one of those
         // reasons — see below.
@@ -6637,6 +6827,7 @@ fn dispatch_with_peer(
             if state.trial_profile
                 && on
                 && (!state.homed.load(Ordering::Relaxed)
+                    || intents.parking()
                     || !state.imu_ready.load(Ordering::Relaxed)
                     || state.fallen.load(Ordering::Relaxed)
                     || !state.policy_enabled
@@ -6654,10 +6845,8 @@ fn dispatch_with_peer(
             // to the standing policy like any other enable.
             let result = {
                 intents.set_enabled(on);
-                // No init here: stopping is what returns the robot to its home pose (the
-                // loop commands it directly on the disable — the prototype's "returning
-                // to default pose"), so the next start already begins from home. From
-                // limp, the enable-triggered bring-up still ramps torque on as ever.
+                // HD1910 disable/EOF holds the measured pose. Explicit parking is the
+                // separate owner-only path that returns an armed robot to HOME.
                 proto::IntentResult {
                     accepted: true,
                     reason: Some(
@@ -6707,7 +6896,43 @@ fn dispatch_with_peer(
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
-        proto::Call::RobotHealth => proto::Response::ok(Some(id), &state.health()),
+        proto::Call::RobotHealth => {
+            let mut health = state.health();
+            // A driver can poll between RPC acknowledgement and the next control tick.
+            // Do not let yesterday's holding snapshot release today's parking lease.
+            if intents.parking()
+                && let Some(execution) = health.execution.as_mut()
+            {
+                execution.state = "parking".into();
+                execution.policy_enabled = false;
+            }
+            proto::Response::ok(Some(id), &health)
+        }
+        proto::Call::RobotWalkTrace(p) => {
+            let limit = p.limit.unwrap_or(16);
+            if !(1..=16).contains(&limit) {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(
+                        proto::code::INVALID_PARAMS,
+                        "walk trace limit must be 1..16",
+                    ),
+                );
+            }
+            let (frames, retained) = {
+                let trace = state.walk_trace.lock().unwrap_or_else(|p| p.into_inner());
+                (trace.page(p.before_ns, usize::from(limit)), trace.len())
+            };
+            proto::Response::ok(
+                Some(id),
+                &serde_json::json!({
+                    "joint_names": duck_control::JOINT_NAMES,
+                    "joint_ids": duck_control::model::joint_ids(state.leg_ids_mirrored),
+                    "retained_frames": retained,
+                    "frames": frames
+                }),
+            )
+        }
         proto::Call::RobotServoSession(params) => {
             dispatch_servo_session(state, intents, id, params, peer)
         }
@@ -6956,6 +7181,67 @@ mod mapping {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[test]
+    fn default_walk_rate_bounds_the_recorded_left_ankle_step() {
+        let limits = hd1910_walk_limits(&params::WalkProtection::default());
+        assert_eq!(limits.max_velocity_rad_s.iter().flatten().count(), 10);
+        assert!(limits.max_tracking_error_rad.iter().all(Option::is_none));
+        let ankle = duck_control::model::joint_index("left_ankle").unwrap();
+        let mut previous = DEFAULT_POSITION;
+        previous[ankle] = (-38.784_f64).to_radians();
+        let mut requested = previous;
+        requested[ankle] = 8.240_f64.to_radians();
+        let mut guard = trial_safety::WalkGuard::default();
+        let period = Duration::from_millis(20);
+        guard
+            .prepare(0, period, Some(&previous), None, &previous, &limits)
+            .unwrap();
+        let step = guard
+            .prepare(
+                20_000_000,
+                period,
+                Some(&previous),
+                Some(&previous),
+                &requested,
+                &limits,
+            )
+            .unwrap();
+        assert_eq!(step.rate_limited_mask, 1 << ankle);
+        assert!((step.targets[ankle].to_degrees() - (-25.224)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn walk_trace_rpc_preserves_missing_receipts_and_uses_exclusive_cursor() {
+        let (_dir, state) = state_over("");
+        let intents = Intents::new();
+        for t_ns in [10, 20, 30] {
+            state
+                .walk_trace
+                .lock()
+                .unwrap()
+                .push(trial_safety::WalkFrame {
+                    t_ns,
+                    ..Default::default()
+                });
+        }
+        let read = |before_ns, limit| {
+            let call = proto::Call::RobotWalkTrace(proto::WalkTraceParams { before_ns, limit });
+            dispatch_with_peer(&state, &intents, proto::Id::Number(1), &call, None)
+        };
+        let result = read(Some(30), Some(1)).result.unwrap();
+        assert_eq!(result["retained_frames"], 3);
+        assert_eq!(result["frames"].as_array().unwrap().len(), 1);
+        assert_eq!(result["frames"][0]["t_ns"], 20);
+        assert!(result["frames"][0]["issued"].is_null());
+        assert_eq!(result["joint_names"].as_array().unwrap().len(), NUM_JOINTS);
+        for limit in [0, 17] {
+            assert_eq!(
+                read(None, Some(limit)).error.unwrap().code,
+                proto::code::INVALID_PARAMS
+            );
+        }
+    }
 
     #[test]
     fn trial_runtime_readiness_does_not_recheck_fallen() {
@@ -7210,6 +7496,40 @@ mod tests {
                 .unwrap()
                 .revoked
                 .contains("uid:second")
+        );
+    }
+
+    #[test]
+    fn parking_requires_the_current_driver_and_an_enabled_gait() {
+        let (_dir, mut state) = state_over("");
+        Arc::get_mut(&mut state).unwrap().trial_profile = true;
+        let intents = Intents::new();
+        let call = |method: proto::Call, who: &str| {
+            dispatch_with_peer(&state, &intents, proto::Id::Number(1), &method, Some(who))
+        };
+        assert!(call(proto::Call::RobotPark, "a").error.is_some());
+        let acquire = || proto::Call::RobotDriverSession(proto::DriverSessionParams { on: true });
+        assert!(call(acquire(), "a").error.is_none());
+        assert!(call(proto::Call::RobotPark, "a").error.is_none());
+        assert!(!intents.parking());
+        intents.set_enabled(true);
+        assert!(call(proto::Call::RobotStop, "a").error.is_none());
+        assert!(intents.enabled());
+        assert!(call(proto::Call::RobotPark, "b").error.is_some());
+        assert!(call(proto::Call::RobotPark, "a").error.is_none());
+        assert!(!intents.enabled());
+        assert!(intents.parking());
+        assert_eq!(intents.take_power_request(), None);
+        assert!(call(acquire(), "b").error.is_none());
+        assert!(!intents.parking());
+        assert!(call(proto::Call::RobotPark, "a").error.is_some());
+        intents.set_enabled(true);
+        assert!(call(proto::Call::RobotPark, "b").error.is_none());
+        assert!(call(proto::Call::RobotRelax, "a").error.is_none());
+        assert!(!intents.parking());
+        assert_eq!(
+            intents.take_power_request(),
+            Some(intents::PowerRequest::Relax)
         );
     }
 

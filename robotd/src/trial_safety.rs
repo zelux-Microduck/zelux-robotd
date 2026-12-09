@@ -2,6 +2,10 @@
 use duck_control::{DEFAULT_POSITION, NUM_JOINTS, Sensors};
 use std::time::Duration;
 
+#[path = "walk_guard.rs"]
+mod walk_guard;
+pub use walk_guard::{WalkFrame, WalkGuard, WalkLimits, WalkTrace};
+
 /// Bring policy output in over the same two-second scale as the verified home ramp.
 pub const POLICY_ACTIVATION_RAMP: Duration = Duration::from_secs(2);
 

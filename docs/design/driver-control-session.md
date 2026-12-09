@@ -26,16 +26,30 @@ offsets with torque held. This is not unloading or proof of no head displacement
 
 `robot.stop` zeros velocity but preserves ordinary head/body intent.
 `robot.enable(false)` in walk-v2 stops inference and holds measured pose.
+`robot.park` (API 48) is the HD1910 driver's explicit stop. It ends inference,
+holds the entry measurement until three fresh stationary samples, then ramps
+to HOME for at least two seconds at up to 1 rad/s and confirms HOME from three
+fresh samples. The approach requires an armed driver and upright body. Excessive
+tilt or rotation, missing feedback, a failed write, or a joint falling behind
+the ramp interrupts the approach. The loop holds the last measured pose while
+torque is available. Relax and driver takeover cancel a pending
+park. Parking cannot enable torque. A successful RPC acknowledges the request;
+`robot.health.execution` reports `parking` during the transition and reports
+a fault if the approach is interrupted.
 `robot.relax` requests unloading via the hardware path. Accepted intent is not
 proof of policy execution or actual hardware torque state.
 
 ## Client lifecycle
 
+Agent verifies API 48 or newer with `hello` before taking the driver lease.
+The release verifier checks the packaged Agent's API floor against the bundled
+daemon. Older images can still be verified with their original clients.
 Agent retains one driver socket for acquire, move, stop, enable, confirmation
 and release. A daemon restart fails a pending operation rather than silently
 reconnecting/resuming. Ready requires healthy, IMU ready, policy enabled,
 execution state `policy`, driver armed, no fault and loop tick age <=100 ms.
-Confirmation is bounded to 1.5 seconds with 50 ms polling during transitions
+Enable confirmation is bounded to 1.5 seconds; explicit park confirmation
+allows five seconds for settle, ramp and feedback. Both use 50 ms polling during transitions
 only. Failure retires the socket; no automatic reenable is performed.
 
 Authenticated WebSocket session plus changing generation bind browser input.

@@ -37,6 +37,9 @@ use crate::model::{
     BAUD_RATE, FACTORY_ID, FEETECH_EXPECTED_MODE, JOINT_IDS, JOINT_NAMES, NUM_JOINTS,
 };
 
+mod target_limits;
+use target_limits::Hd1910JointLimits;
+
 /// What `rustypot` returns. Its own alias is private, so it is spelled out here.
 type RpResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -175,8 +178,8 @@ const PHASE_SPEED_UNIT_FINE: u8 = 1 << 2;
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeetechConfig {
     pub joint_ids: [u8; NUM_JOINTS],
-    /// Explicit native capability, not inferred from a wire protocol.
-    pub hd1910_native: bool,
+    /// Only the selected native HD1910 profile uses alpha's model-space bounds.
+    native_limits: Option<Box<Hd1910JointLimits>>,
     /// Feetech `P` per unit of the XL330 `position_p_gain` the rest of the daemon thinks in.
     ///
     /// The control loop's gains (200 running, 160 standing, 50 limp) are XL330 register
@@ -192,7 +195,7 @@ pub struct FeetechConfig {
 impl Default for FeetechConfig {
     fn default() -> Self {
         Self {
-            hd1910_native: false,
+            native_limits: None,
             joint_ids: JOINT_IDS,
             p_scale: 0.16,
             directions: [1.0; NUM_JOINTS],
@@ -229,14 +232,27 @@ impl FeetechConfig {
             };
         }
         Ok(Self {
-            hd1910_native: false,
+            native_limits: None,
             joint_ids: JOINT_IDS,
             p_scale,
             directions: out,
         })
     }
 
+    pub fn with_hd1910_limits(
+        mut self,
+        measured_deg: &std::collections::BTreeMap<String, [f64; 2]>,
+    ) -> std::result::Result<Self, String> {
+        self.native_limits = Some(Box::new(Hd1910JointLimits::new(measured_deg)?));
+        Ok(self)
+    }
+
+    fn hd1910_native(&self) -> bool {
+        self.native_limits.is_some()
+    }
+
     /// Saved directions remain attached to physical IDs, not to a side label.
+    /// Limits describe the logical mechanism and stay at their model index.
     pub fn with_leg_mapping(mut self, mirrored: bool) -> Self {
         let next_ids = crate::model::joint_ids(mirrored);
         if self.joint_ids != next_ids {
@@ -262,6 +278,7 @@ pub struct FeetechIo {
     last_slow: Option<SlowSensors>,
     imu_dxl: Option<ImuDxl>,
     native: crate::hd1910::NativeState,
+    clamps_total: u64,
     last_slow_at: Option<Instant>,
 }
 
@@ -619,6 +636,7 @@ impl FeetechIo {
             last_slow: None,
             imu_dxl: None,
             native: Default::default(),
+            clamps_total: 0,
             last_slow_at: None,
         })
     }
@@ -713,7 +731,7 @@ impl FeetechIo {
     fn read_speed_unit(&mut self) -> Result<()> {
         let id = JOINT_IDS[0];
         let phase = first(self.controller.read_phase(id), "phase", id)?;
-        self.speed_steps_per_count = if self.config.hd1910_native {
+        self.speed_steps_per_count = if self.config.hd1910_native() {
             crate::hd1910::SPEED_STEPS_PER_COUNT
         } else if phase & PHASE_SPEED_UNIT_FINE != 0 {
             1.0
@@ -866,7 +884,7 @@ impl FeetechIo {
     /// Torque on every servo. Every servo is written whatever the others said — see
     /// [`crate::bus::DynamixelIo::set_torque`] for the fall this guards against.
     pub fn set_torque(&mut self, on: bool) -> Result<()> {
-        if self.config.hd1910_native {
+        if self.config.hd1910_native() {
             if !on {
                 return self.native.abort(&mut self.controller);
             }
@@ -1103,7 +1121,7 @@ fn decode_block(block: &[u8], direction: f64, speed_steps_per_count: f64) -> Fee
 
 impl RobotIo for FeetechIo {
     fn read(&mut self) -> Result<Sensors> {
-        if self.config.hd1910_native {
+        if self.config.hd1910_native() {
             self.last_slow = None;
             self.last_slow_at = None;
         }
@@ -1138,7 +1156,7 @@ impl RobotIo for FeetechIo {
                 self.config.directions[joint],
                 self.speed_steps_per_count,
             );
-            if self.config.hd1910_native && !valid_native_feedback(&fb) {
+            if self.config.hd1910_native() && !valid_native_feedback(&fb) {
                 return Err(IoError::Bus(format!(
                     "HD1910 {}: invalid feedback; battery sample rejected",
                     self.config.joint_ids[joint]
@@ -1170,18 +1188,39 @@ impl RobotIo for FeetechIo {
     }
 
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
-        let data: Vec<Vec<u8>> = targets
-            .positions
-            .iter()
-            .zip(&self.config.directions)
-            // Clear duration/speed left by Studio before streaming 50 Hz targets. A stale
-            // speed limit makes the policy command correct targets that never arrive on time.
-            // RAM 42..47 only; never touch acceleration register 41 or EEPROM here.
-            .map(|(&rad, &dir)| studio_goal_bytes(rad_to_raw(rad, dir), 0))
+        self.write_with_receipt(targets).map(|_| ())
+    }
+
+    fn write_with_receipt(
+        &mut self,
+        targets: &JointTargets,
+    ) -> Result<Option<crate::io::JointWriteReceipt>> {
+        let (raw, receipt) = match &self.config.native_limits {
+            Some(limits) => {
+                let (raw, receipt) =
+                    limits.encode(targets, &self.config.directions, self.clamps_total)?;
+                (raw, Some(receipt))
+            }
+            None => (
+                std::array::from_fn(|i| {
+                    rad_to_raw(targets.positions[i], self.config.directions[i])
+                }),
+                None,
+            ),
+        };
+        // Clear stale Studio duration/speed in RAM 42..47 while streaming. Leave register 41
+        // and EEPROM alone. Only a successful broadcast may advance the cumulative clamp count.
+        let data: Vec<_> = raw
+            .into_iter()
+            .map(|goal| studio_goal_bytes(goal, 0))
             .collect();
         self.controller
             .sync_write_raw_data(&self.config.joint_ids, GOAL_POSITION_ADDR, &data)
-            .map_err(|e| IoError::Bus(format!("sync_write goal positions: {e}")))
+            .map_err(|e| IoError::Bus(format!("sync_write goal positions: {e}")))?;
+        if let Some(written) = &receipt {
+            self.clamps_total = written.clamps_total;
+        }
+        Ok(receipt)
     }
 
     fn set_torque(&mut self, on: bool) -> Result<()> {
@@ -1205,7 +1244,7 @@ impl RobotIo for FeetechIo {
 
     fn execution_status(&self) -> Option<duck_ipc_proto::DriverExecutionStatus> {
         self.config
-            .hd1910_native
+            .hd1910_native()
             .then(|| duck_ipc_proto::DriverExecutionStatus {
                 contract: "hd1910-native-ram-v1".into(),
                 speed_steps_per_count: self.speed_steps_per_count,
@@ -1219,7 +1258,7 @@ impl RobotIo for FeetechIo {
     }
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         // Native arm owns verified RAM gains; never write generic STS EEPROM P.
-        if self.config.hd1910_native {
+        if self.config.hd1910_native() {
             return Ok(());
         }
         // P only, and with the EEPROM lock left closed: the value takes effect and is not
@@ -1241,10 +1280,10 @@ impl RobotIo for FeetechIo {
     /// Before the first successful read there is nothing cached, so one read is made; that is
     /// the `robotd init` case, which asks before any tick has run.
     fn slow_sensors(&mut self) -> Result<SlowSensors> {
-        if !self.config.hd1910_native && self.last_slow.is_none() {
+        if !self.config.hd1910_native() && self.last_slow.is_none() {
             self.read()?;
         }
-        if self.config.hd1910_native
+        if self.config.hd1910_native()
             && self
                 .last_slow_at
                 .is_none_or(|at| at.elapsed() > Duration::from_millis(200))

@@ -1688,6 +1688,8 @@ impl PolicyParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SafetyParams {
+    /// Ordinary HD1910 walking, independent of skills, HOME and maintenance.
+    pub hd1910_walk: WalkProtection,
     /// Projected-gravity z above which the robot counts as going down. Upright is about
     /// -1.0; on its side is near 0.
     pub fall_gravity_z: f64,
@@ -1773,9 +1775,52 @@ impl Default for PolicyParams {
     }
 }
 
+/// Limits are keyed by logical joint name, independent of the physical bus ID.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WalkProtection {
+    pub max_velocity_deg_s: std::collections::BTreeMap<String, f64>,
+    pub max_tracking_error_deg: std::collections::BTreeMap<String, f64>,
+    pub tracking_duration_ms: Option<u64>,
+}
+
+impl WalkProtection {
+    // Use the HD-1910-C001's 7.4 V no-load rating (113 rpm) as a ceiling for the
+    // default *command* trajectory. It is not an estimate of loaded joint speed.
+    pub const DEFAULT_LEG_RATE_DEG_S: f64 = 113.0 * 6.0;
+
+    pub fn is_leg(name: &str) -> bool {
+        duck_ipc_proto::JOINT_NAMES.contains(&name)
+            && (name.starts_with("left_") || name.starts_with("right_"))
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (field, values) in [
+            ("max_velocity_deg_s", &self.max_velocity_deg_s),
+            ("max_tracking_error_deg", &self.max_tracking_error_deg),
+        ] {
+            for (joint, value) in values {
+                if !Self::is_leg(joint) || !value.is_finite() || *value <= 0.0 {
+                    return Err(format!(
+                        "invalid safety.hd1910_walk.{field}.{joint}: expected a leg joint and a finite positive value"
+                    ));
+                }
+            }
+        }
+        if !self.max_tracking_error_deg.is_empty() && self.tracking_duration_ms.unwrap_or(0) == 0 {
+            return Err(
+                "safety.hd1910_walk tracking tolerances require positive tracking_duration_ms"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Default for SafetyParams {
     fn default() -> Self {
         Self {
+            hd1910_walk: WalkProtection::default(),
             fall_gravity_z: -0.5,
             fall_debounce_ms: 200,
             deadman_ms: 500,
@@ -1950,7 +1995,7 @@ pub struct ServoProtocolOption {
     pub reason: Option<String>,
 }
 
-/// What the Feetech backend cannot read off the bus. Both values are measured on the robot.
+/// Feetech wiring, gain scale, and optional device-specific travel measurements.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BusFeetech {
@@ -1963,6 +2008,10 @@ pub struct BusFeetech {
     /// +1 or -1 per joint, in joint order (left leg, neck/head/mouth, right leg): whether the
     /// servo's increasing count is the model's positive rotation.
     pub directions: Vec<i8>,
+    /// Optional measured lower/upper angles in degrees, keyed by logical joint name.
+    /// Native HD1910 control intersects these ranges with the robot model at startup.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub measured_limits_deg: std::collections::BTreeMap<String, [f64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2031,6 +2080,7 @@ impl Default for BusFeetech {
             leg_ids_mirrored: false,
             p_scale: 0.16,
             directions: vec![1; 15],
+            measured_limits_deg: Default::default(),
         }
     }
 }
@@ -2064,6 +2114,8 @@ impl Default for UpdateGate {
 pub enum ParamsError {
     #[error("{path}: invalid policy profile: {reason}")]
     PolicyProfile { path: String, reason: String },
+    #[error("{path}: invalid HD1910 walk protection: {reason}")]
+    WalkProtection { path: String, reason: String },
     #[error("reading {path}: {source}")]
     Read {
         path: String,
@@ -2179,6 +2231,13 @@ impl Params {
     /// Reject values that would produce a loop that cannot work, at startup rather than as
     /// a division by zero three seconds later.
     fn validate(&self, path: &Path) -> Result<(), ParamsError> {
+        self.safety
+            .hd1910_walk
+            .validate()
+            .map_err(|reason| ParamsError::WalkProtection {
+                path: path.display().to_string(),
+                reason,
+            })?;
         policy_profile::validate(self).map_err(|reason| ParamsError::PolicyProfile {
             path: path.display().to_string(),
             reason,
@@ -2286,6 +2345,53 @@ fn without_unknown_keys(text: &str) -> Option<(Result<Params, toml::de::Error>, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn walk_protection_accepts_only_named_leg_limits_and_timed_tracking() {
+        let config: super::Params = toml::from_str(
+            "[safety.hd1910_walk]\ntracking_duration_ms = 120\n\
+             [safety.hd1910_walk.max_velocity_deg_s]\nleft_ankle = 180\n\
+             [safety.hd1910_walk.max_tracking_error_deg]\nright_knee = 15",
+        )
+        .unwrap();
+        let mut walk = config.safety.hd1910_walk;
+        assert!(walk.validate().is_ok());
+        walk.tracking_duration_ms = None;
+        assert!(walk.validate().is_err());
+        walk.tracking_duration_ms = Some(0);
+        assert!(walk.validate().is_err());
+        walk.max_tracking_error_deg.clear();
+        walk.max_velocity_deg_s.insert("neck_pitch".into(), 10.0);
+        assert!(walk.validate().is_err());
+        walk.max_velocity_deg_s.remove("neck_pitch");
+        walk.max_velocity_deg_s
+            .insert("left_ankle".into(), f64::NAN);
+        assert!(walk.validate().is_err());
+    }
+
+    #[test]
+    fn hd1910_measured_travel_is_optional_and_keyed_by_logical_name() {
+        let legacy: super::Params =
+            toml::from_str("[bus.feetech]\nleg_ids_mirrored = true").unwrap();
+        assert!(legacy.bus.feetech.measured_limits_deg.is_empty());
+        let config: super::Params = toml::from_str(
+            "[bus.feetech.measured_limits_deg]\nleft_hip_roll = [-14, 20]\nright_ankle = [-70.0, 68.5]",
+        ).unwrap();
+        assert_eq!(
+            config.bus.feetech.measured_limits_deg["left_hip_roll"],
+            [-14.0, 20.0]
+        );
+        assert_eq!(
+            config.bus.feetech.measured_limits_deg["right_ankle"],
+            [-70.0, 68.5]
+        );
+        assert!(
+            toml::from_str::<super::Params>(
+                "[bus.feetech.measured_limits_deg]\nleft_knee = [-70.0]"
+            )
+            .is_err()
+        );
+    }
+
     /// [`Slot::as_str`] must be the *serde key*, because `robotctl policy load` writes
     /// `policy.<slot>` into `robotd.toml` with it. A display name that merely reads well —
     /// `sit_stand`, `groundPick` — would write a key `Params` then ignores as unknown, and the

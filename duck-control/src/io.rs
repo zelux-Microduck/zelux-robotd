@@ -142,6 +142,26 @@ pub struct JointTargets {
     pub positions: [f64; NUM_JOINTS],
 }
 
+/// Model-space angles sent by a successful goal write. Hardware reports the angles
+/// represented by its encoded counts. Joint feedback is sampled separately.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointWriteReceipt {
+    pub positions: [f64; NUM_JOINTS],
+    pub clamped: [bool; NUM_JOINTS],
+    pub clamps_total: u64,
+}
+
+impl JointWriteReceipt {
+    /// Floating-point goals are transmitted directly by the simulated backends.
+    pub(crate) fn simulated(targets: &JointTargets) -> Self {
+        Self {
+            positions: targets.positions,
+            clamped: [false; NUM_JOINTS],
+            clamps_total: 0,
+        }
+    }
+}
+
 impl JointTargets {
     pub fn new(positions: [f64; NUM_JOINTS]) -> Self {
         Self { positions }
@@ -215,6 +235,12 @@ pub trait RobotIo {
     /// One transaction for the motor backend, optionally including its legacy embedded IMU.
     fn read(&mut self) -> Result<Sensors>;
     fn write(&mut self, targets: &JointTargets) -> Result<()>;
+
+    /// Backends which know the transmitted joint goals return the receipt for this write.
+    fn write_with_receipt(&mut self, targets: &JointTargets) -> Result<Option<JointWriteReceipt>> {
+        self.write(targets)?;
+        Ok(None)
+    }
 
     /// Set the position P gain on every joint.
     ///
@@ -403,6 +429,11 @@ impl RobotIo for FakeIo {
         Ok(())
     }
 
+    fn write_with_receipt(&mut self, targets: &JointTargets) -> Result<Option<JointWriteReceipt>> {
+        self.write(targets)?;
+        Ok(Some(JointWriteReceipt::simulated(targets)))
+    }
+
     fn set_gain(&mut self, kp: u16) -> Result<()> {
         self.last_gain = Some(kp);
         Ok(())
@@ -489,6 +520,19 @@ mod tests {
         let mut moved = DEFAULT_POSITION;
         moved[0] = 0.5;
         io.write(&JointTargets::new(moved)).unwrap();
+        assert_eq!(io.read().unwrap().positions, DEFAULT_POSITION);
+    }
+
+    #[test]
+    fn frozen_fake_receipt_reports_the_command_while_feedback_stays_put() {
+        let mut io = FakeIo::at(DEFAULT_POSITION).frozen();
+        let targets = JointTargets::new([0.25; NUM_JOINTS]);
+        let receipt = io.write_with_receipt(&targets).unwrap().unwrap();
+        assert_eq!(receipt.positions, io.last_written.unwrap().positions);
+        assert_eq!(receipt.positions, targets.positions);
+        assert_eq!(receipt.clamped, [false; NUM_JOINTS]);
+        assert_eq!(receipt.clamps_total, 0);
+        assert_eq!(io.writes, 1);
         assert_eq!(io.read().unwrap().positions, DEFAULT_POSITION);
     }
 

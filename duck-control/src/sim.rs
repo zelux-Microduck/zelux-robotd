@@ -36,7 +36,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::imu::ImuData;
-use crate::io::{IoError, JointTargets, Result, RobotIo, Sensors, SlowSensors};
+use crate::io::{IoError, JointTargets, JointWriteReceipt, Result, RobotIo, Sensors, SlowSensors};
 use crate::model::NUM_JOINTS;
 
 /// Bumped when the wire format changes in a way an older peer would misread.
@@ -276,10 +276,19 @@ impl RobotIo for RemoteIo {
     }
 
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
+        // JSON cannot represent a non-finite angle; serde_json would send null.
+        if targets.positions.iter().any(|angle| !angle.is_finite()) {
+            return Err(IoError::Bus("non-finite simulator joint target".into()));
+        }
         let ack: Ack = self.call(&Request::Write {
             targets: &targets.positions,
         })?;
         acked(ack, "the joint targets")
+    }
+
+    fn write_with_receipt(&mut self, targets: &JointTargets) -> Result<Option<JointWriteReceipt>> {
+        self.write(targets)?;
+        Ok(Some(JointWriteReceipt::simulated(targets)))
     }
 
     fn set_gain(&mut self, kp: u16) -> Result<()> {
@@ -394,6 +403,27 @@ mod tests {
         let said = error.to_string();
         assert!(said.contains("99") && said.contains("1"), "{said}");
         assert!(said.contains("different repositories"), "{said}");
+    }
+
+    #[test]
+    fn remote_receipt_requires_ack_and_matches_the_transmitted_goals() {
+        let (addr, sim) = simulator(vec![vec![HELLO, OK, r#"{"error":"goals refused"}"#]]);
+        let mut io = RemoteIo::at(addr);
+        let goals = JointTargets::new(std::array::from_fn(|i| (i as f64 - 7.0) / 8.0));
+        let receipt = io.write_with_receipt(&goals).unwrap().unwrap();
+        assert!(io.write_with_receipt(&goals).is_err());
+        assert!(
+            io.write_with_receipt(&JointTargets::new([f64::NAN; NUM_JOINTS]))
+                .is_err()
+        );
+
+        let heard = sim.join().unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&heard[1]).unwrap();
+        assert_eq!(heard.len(), 3);
+        assert_eq!(frame["targets"], serde_json::json!(receipt.positions));
+        assert_eq!(receipt.positions, goals.positions);
+        assert_eq!(receipt.clamped, [false; NUM_JOINTS]);
+        assert_eq!(receipt.clamps_total, 0);
     }
 
     #[test]

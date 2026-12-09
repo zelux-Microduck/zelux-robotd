@@ -39,11 +39,8 @@ use crate::obs::Command;
 
 /// The XL330's position range: one turn, centred, from the count↔radian conversion.
 ///
-/// This is the *actuator's* travel, not a per-joint anatomical limit — the alpha robot's
-/// real joint limits live in the MJCF, which is not vendored here. So this catches a policy
-/// emitting `NaN`, an absurd action scale, or a garbage tensor; it will not stop a joint
-/// being driven somewhere mechanically unwise. Recorded plainly rather than dressed up,
-/// because a limit that looks per-joint but is not would imply protection nobody has.
+/// The generic envelope catches absurd scales on every backend. Native HD1910 writes
+/// also enforce each joint's model and configured travel before encoding the wire goal.
 pub const ACTUATOR_MIN: f64 = -std::f64::consts::PI;
 pub const ACTUATOR_MAX: f64 = std::f64::consts::PI;
 
@@ -94,6 +91,8 @@ pub enum Limit {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Applied {
     pub limits: Vec<Limit>,
+    /// Absent for inhibited outputs and backends without an encoded-goal receipt.
+    pub written: Option<crate::io::JointWriteReceipt>,
 }
 
 impl Applied {
@@ -303,24 +302,26 @@ impl<T: RobotIo> Safety<T> {
         // Non-finite is refused, not clamped. Clamping `NaN` silently produces a boundary
         // value, which is a plausible-looking joint angle — far worse than declining to
         // move, because the robot would lurch to a limit rather than hold still.
-        if targets.iter().any(|v| !v.is_finite()) {
+        let safe = if targets.iter().any(|v| !v.is_finite()) {
             applied.limits.push(Limit::NotFinite);
-            self.io.write(&JointTargets::new(hold))?;
-            return Ok(applied);
-        }
-
-        let mut safe = targets;
-        for value in safe.iter_mut() {
-            let clamped = value.clamp(ACTUATOR_MIN, ACTUATOR_MAX);
-            if clamped != *value {
-                if !applied.limited_by(Limit::Range) {
-                    applied.limits.push(Limit::Range);
-                }
-                *value = clamped;
+            hold
+        } else {
+            let bounded = targets.map(|value| value.clamp(ACTUATOR_MIN, ACTUATOR_MAX));
+            if bounded != targets {
+                applied.limits.push(Limit::Range);
             }
-        }
+            bounded
+        };
 
-        self.io.write(&JointTargets::new(safe))?;
+        applied.written = self.io.write_with_receipt(&JointTargets::new(safe))?;
+        if applied
+            .written
+            .as_ref()
+            .is_some_and(|r| r.clamped.contains(&true))
+            && !applied.limited_by(Limit::Range)
+        {
+            applied.limits.push(Limit::Range);
+        }
         Ok(applied)
     }
 

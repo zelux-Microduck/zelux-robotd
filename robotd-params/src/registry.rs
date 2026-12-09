@@ -115,7 +115,7 @@ pub const REGISTRY: &[Entry] = &[
     entry(
         "bus.feetech",
         Kind::Record("p_scale = 0.16\ndirections = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]"),
-        "Feetech build only: gain scale and per-joint direction, measured on the bench — edit robotd.toml by hand",
+        "Feetech gain scale and directions; HD1910 measured_limits_deg may narrow model travel by logical joint name",
     ),
     // ── [control] ────────────────────────────────────────────────────────────
     entry("control.hz", Kind::Integer, "Control loop rate"),
@@ -246,6 +246,11 @@ pub const REGISTRY: &[Entry] = &[
         "Reference voltage the gains were identified at",
     ),
     // ── [safety] ─────────────────────────────────────────────────────────────
+    entry(
+        "safety.hd1910_walk",
+        Kind::Record("max_velocity_deg_s = {}\nmax_tracking_error_deg = {}"),
+        "HD1910 leg command rates (deg/s) and optional measured tracking tolerances (deg) with tracking_duration_ms",
+    ),
     entry(
         "safety.fall_gravity_z",
         Kind::Float,

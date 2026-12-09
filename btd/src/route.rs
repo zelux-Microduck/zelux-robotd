@@ -128,6 +128,7 @@ fn permits(call: &proto::Call) -> bool {
 
         // Is the robot alright? The one `robot.*` call an app has any use for.
         RobotHealth => true,
+        RobotWalkTrace(_) => false, // Diagnostic pages exceed the BLE notification budget.
 
         // ── provisioning, which is what §4.1 puts BLE here for ──────────────
         //
@@ -451,7 +452,7 @@ fn permits(call: &proto::Call) -> bool {
         // deadman in `robotd` already stops the robot when intents stop arriving, which is the
         // mechanism that does not depend on a phone being in range. A real e-stop is physical.
         // Reconsider deliberately if the app ever needs it, with that caveat stated in the UI.
-        RobotStop => false,
+        RobotStop | RobotPark => false,
 
         // High-rate telemetry. `robot.subscribe` streams state at up to the control rate; over
         // BLE that is a firehose into a 20-byte pipe, and a client would get a decimated,

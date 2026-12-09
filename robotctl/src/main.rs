@@ -51,6 +51,7 @@ mod monitor;
 mod path_map;
 mod servo_config;
 mod show;
+mod walk_trace;
 
 /// Exit codes. Stable — CI asserts on these.
 mod exit {
@@ -338,6 +339,14 @@ enum Namespace {
         hz: u32,
 
         /// One JSON object per line, for piping somewhere.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read the last 250 recorded HD1910 walk ticks (five seconds at 50 Hz).
+    /// Includes requested and issued joint targets and fresh feedback, oldest first.
+    WalkTrace {
+        /// Print the complete joint vectors and limiter masks as one JSON object.
         #[arg(long)]
         json: bool,
     },
@@ -4559,6 +4568,7 @@ fn resolve_from_dir(dir: &std::path::Path) -> Result<String, Failure> {
 fn run(cli: Cli) -> Result<(), Failure> {
     let command = match cli.namespace {
         Namespace::Frame { output } => return frame::run(&cli.media_socket, &output),
+        Namespace::WalkTrace { json } => return walk_trace::run(&cli.robot_socket, json),
         Namespace::Health { json } => {
             return run_health(&cli.socket, &cli.robot_socket, &cli.config_socket, json);
         }

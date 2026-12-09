@@ -371,7 +371,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 // v45: persistent, validated servo bus protocol selection (no live switching).
 // v46: explicitly confirmed, revision-checked servo protocol restart.
 /// v47: read-only maintenance profile and per-servo center previews from the bus owner.
-pub const API_VERSION: u32 = 47;
+/// v48: driver-owned guarded HD1910 parking and read-only walk diagnostics.
+pub const API_VERSION: u32 = 48;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -520,6 +521,7 @@ pub mod method {
     pub const ROBOT_SAFE_TO_RESTART: &str = "robot.safeToRestart";
     /// Did the robot come up correctly? The post-update health gate.
     pub const ROBOT_HEALTH: &str = "robot.health";
+    pub const ROBOT_WALK_TRACE: &str = "robot.walkTrace";
     /// Change the selected IMU model or mounting correction through robotd.
     pub const ROBOT_CONFIGURE_IMU: &str = "robot.imu.configure";
     pub const ROBOT_SERVO_PROTOCOL: &str = "robot.servoProtocol";
@@ -560,6 +562,8 @@ pub mod method {
     pub const ROBOT_LOOK: &str = "robot.look";
     /// Stop moving — zero the velocity. Not "go limp".
     pub const ROBOT_STOP: &str = "robot.stop";
+    /// Explicit HD1910 stop: leave the gait and approach HOME when feedback permits.
+    pub const ROBOT_PARK: &str = "robot.park";
     /// Turn policy execution on or off.
     pub const ROBOT_ENABLE: &str = "robot.enable";
 
@@ -940,6 +944,8 @@ pub enum Call {
     // ── robot.* ──────────────────────────────────────────────────────────────
     RobotSafeToRestart,
     RobotHealth,
+    /// A bounded page of recent HD1910 walk control cycles, in chronological order.
+    RobotWalkTrace(WalkTraceParams),
     /// Change the persistent IMU model or mounting correction. Does not restart robotd.
     RobotConfigureImu(ImuConfigParams),
     RobotServoProtocol(ServoProtocolParams),
@@ -961,6 +967,7 @@ pub enum Call {
     /// Discrete. Send as a request; the answer is [`LookResult`].
     RobotLook(LookParams),
     RobotStop,
+    RobotPark,
     RobotEnable(EnableParams),
     /// Power the joints and ramp to the home pose. No policy needed.
     RobotInit,
@@ -1140,6 +1147,7 @@ impl Call {
             Call::Subscribe => method::SUBSCRIBE,
             Call::RobotSafeToRestart => method::ROBOT_SAFE_TO_RESTART,
             Call::RobotHealth => method::ROBOT_HEALTH,
+            Call::RobotWalkTrace(_) => method::ROBOT_WALK_TRACE,
             Call::RobotConfigureImu(_) => method::ROBOT_CONFIGURE_IMU,
             Call::RobotServoProtocol(_) => method::ROBOT_SERVO_PROTOCOL,
             Call::RobotServoDirections(_) => method::ROBOT_SERVO_DIRECTIONS,
@@ -1152,6 +1160,7 @@ impl Call {
             Call::RobotHead(_) => method::ROBOT_HEAD,
             Call::RobotLook(_) => method::ROBOT_LOOK,
             Call::RobotStop => method::ROBOT_STOP,
+            Call::RobotPark => method::ROBOT_PARK,
             Call::RobotEnable(_) => method::ROBOT_ENABLE,
             Call::RobotInit => method::ROBOT_INIT,
             Call::RobotRelax => method::ROBOT_RELAX,
@@ -1332,6 +1341,7 @@ impl Call {
             Call::RobotSafeToRestart
             | Call::RobotHealth
             | Call::RobotConfigureImu(_)
+            | Call::RobotWalkTrace(_)
             | Call::RobotServoProtocol(_)
             | Call::RobotServoDirections(_)
             | Call::RobotRestartImu(_)
@@ -1349,6 +1359,7 @@ impl Call {
             | Call::RobotHead(_)
             | Call::RobotLook(_)
             | Call::RobotStop
+            | Call::RobotPark
             | Call::RobotEnable(_)
             | Call::RobotInit
             | Call::RobotRelax
@@ -1490,6 +1501,7 @@ impl Call {
             Call::RobotSetSkill(p) => encode(p),
             Call::RobotRemoveSkill(p) => encode(p),
             Call::RobotConfigureImu(p) => encode(p),
+            Call::RobotWalkTrace(p) => encode(p),
             Call::RobotServoProtocol(p) => encode(p),
             Call::RobotServoDirections(p) => encode(p),
             Call::RobotRestartImu(p) => encode(p),
@@ -1502,6 +1514,7 @@ impl Call {
             | Call::RobotModelApi
             | Call::RobotRemoteSessionActive
             | Call::RobotStop
+            | Call::RobotPark
             | Call::RobotInit
             | Call::RobotRelax
             | Call::RobotShutdown
@@ -1555,6 +1568,7 @@ impl Call {
             method::SUBSCRIBE => Call::Subscribe,
             method::ROBOT_SAFE_TO_RESTART => Call::RobotSafeToRestart,
             method::ROBOT_HEALTH => Call::RobotHealth,
+            method::ROBOT_WALK_TRACE => Call::RobotWalkTrace(decode(params)?),
             method::ROBOT_CONFIGURE_IMU => Call::RobotConfigureImu(decode(params)?),
             method::ROBOT_SERVO_PROTOCOL => Call::RobotServoProtocol(decode(params)?),
             method::ROBOT_SERVO_DIRECTIONS => Call::RobotServoDirections(decode(params)?),
@@ -1567,6 +1581,7 @@ impl Call {
             method::ROBOT_HEAD => Call::RobotHead(decode(params)?),
             method::ROBOT_LOOK => Call::RobotLook(decode(params)?),
             method::ROBOT_STOP => Call::RobotStop,
+            method::ROBOT_PARK => Call::RobotPark,
             method::ROBOT_ENABLE => Call::RobotEnable(decode(params)?),
             method::ROBOT_INIT => Call::RobotInit,
             method::ROBOT_RELAX => Call::RobotRelax,
@@ -1697,6 +1712,7 @@ pub mod test_support {
             Call::Subscribe,
             Call::RobotSafeToRestart,
             Call::RobotHealth,
+            Call::RobotWalkTrace(WalkTraceParams::default()),
             Call::RobotServoDirections(ServoDirectionsParams::Status {}),
             Call::RobotServoProtocol(ServoProtocolParams::Status {}),
             Call::RobotConfigureImu(ImuConfigParams {
@@ -1738,6 +1754,7 @@ pub mod test_support {
                 neck_pitch: 0.2,
             }),
             Call::RobotStop,
+            Call::RobotPark,
             Call::RobotEnable(EnableParams {
                 on: true,
                 toggle: false,
@@ -3490,6 +3507,15 @@ pub struct ServoSessionResult {
 #[serde(deny_unknown_fields)]
 pub struct DriverSessionParams {
     pub on: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WalkTraceParams {
+    /// Exclusive timestamp of the oldest frame on the preceding page.
+    pub before_ns: Option<u64>,
+    /// Default and maximum page size are 16 frames.
+    pub limit: Option<u8>,
 }
 
 /// Answer to [`Call::RobotHealth`].
@@ -5547,7 +5573,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            73,
+            75,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
