@@ -145,8 +145,7 @@ pub struct Intents {
     head: ArcSwap<Stamped<[f64; 4]>>,
     /// Standing body pose. Unstamped: `active: false` is its own "nobody is posing".
     pose: ArcSwap<PoseIntent>,
-    /// Mouth opening, 0..1, as `f64::to_bits`. Continuous like the twist, unstamped like
-    /// the pose — a mouth left open by a dead client is exactly what the prototype does.
+    /// Mouth opening, 0..1, as `f64::to_bits`. Held until updated or the driver lease ends.
     mouth: std::sync::atomic::AtomicU64,
     /// A single command level keeps park mutually exclusive with enable and relax.
     drive: AtomicU8,
@@ -315,10 +314,11 @@ impl Intents {
         }));
     }
 
-    /// Clear the head target when its controller lease ends, so the next owner does not inherit
-    /// a latched pose from a disconnected pad or browser session.
-    pub fn clear_head(&self) {
+    /// Reset pose and jaw commands when ownership changes or maintenance takes over.
+    pub fn clear_driver_pose(&self) {
         self.set_head([0.0; 4]);
+        self.set_pose(PoseIntent::default());
+        self.set_mouth(0.0);
     }
 
     /// Zero the velocity now. Distinct from the deadman only in that it is deliberate.

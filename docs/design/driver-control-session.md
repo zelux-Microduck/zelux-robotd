@@ -11,20 +11,20 @@ revoked and cannot reacquire: it must close and open a new socket. Queries do
 not acquire control. Revoked peer tombstones are removed on EOF.
 
 Acquisition is serialized with movement dispatch and servo-maintenance claims.
-It clears twist, body-pose active/offset and head command offsets before
+It clears twist, body-pose active/offset, head command offsets and jaw opening before
 new commands can be installed. Same-owner explicit re-entry is also a barrier.
 RPC and notification intents share the guard. Emergency relax remains an
 override and revokes driving, not a way to re-enable it.
 
 `robot.driverSession {"on":false}` releases only the caller's lease. Release
 from a revoked connection is an idempotent no-op and cannot clear a new owner's
-intent. Current-owner EOF clears its modes/twist. In walk-v2, release/EOF also
+intent. Release and current-owner EOF clear its modes, twist and jaw opening. In walk-v2, release/EOF also
 disable policy through the existing measured-pose-hold contract. Neither
 requests torque ON, HOME, or a replacement policy. Head clearing means neutral
 command offsets, not measured position: an active controller may consume these
 offsets with torque held. This is not unloading or proof of no head displacement.
 
-`robot.stop` zeros velocity but preserves ordinary head/body intent.
+`robot.stop` zeros velocity and preserves the driver's head, body and jaw settings.
 `robot.enable(false)` in walk-v2 stops inference and holds measured pose.
 `robot.park` (API 48) is the HD1910 driver's explicit stop. It ends inference,
 holds the entry measurement until three fresh stationary samples, then ramps

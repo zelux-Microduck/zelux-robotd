@@ -583,8 +583,7 @@ impl Drop for ServoConnectionGuard {
                 if self.state.trial_profile {
                     self.intents.set_enabled(false);
                 }
-                self.intents.clear_head();
-                self.intents.set_pose(intents::PoseIntent::default());
+                self.intents.clear_driver_pose();
             }
         }
     }
@@ -6096,8 +6095,7 @@ fn dispatch_servo_session(
                                 driver_lease.revoked.insert(owner);
                             }
                             intents.stop();
-                            intents.clear_head();
-                            intents.set_pose(intents::PoseIntent::default());
+                            intents.clear_driver_pose();
                             *slot = Some(ServoLease {
                                 id: session_id.clone(),
                                 peer: peer.to_owned(),
@@ -6242,8 +6240,7 @@ fn take_driver_session(lease: &mut DriverLease, peer: &str, intents: &Intents) {
     // Explicit reacquisition on the same socket is also an entry-to-drive barrier.
     // Preserve ordinary stop semantics; only this lifecycle transition clears modes.
     intents.stop();
-    intents.clear_head();
-    intents.set_pose(intents::PoseIntent::default());
+    intents.clear_driver_pose();
 }
 
 fn driver_session_request(
@@ -6283,8 +6280,7 @@ fn driver_session_request(
         if state.trial_profile {
             intents.set_enabled(false);
         }
-        intents.clear_head();
-        intents.set_pose(intents::PoseIntent::default());
+        intents.clear_driver_pose();
         Ok(proto::IntentResult::accepted())
     } else if lease.revoked.contains(peer) {
         // Cleanup may arrive after a safety override or a newer owner has already revoked this
@@ -6444,8 +6440,7 @@ fn dispatch_with_peer(
         if let Some(owner) = guard.owner.take() {
             guard.revoked.insert(owner);
             intents.stop();
-            intents.clear_head();
-            intents.set_pose(intents::PoseIntent::default());
+            intents.clear_driver_pose();
         }
         Some(guard)
     } else if is_driver_control_call(call) {
@@ -7383,6 +7378,7 @@ mod tests {
             active: true,
         });
         intents.set_head([0.1, 0.2, 0.3, 0.4]);
+        intents.set_mouth(1.0);
         let second = dispatch_with_peer(&state, &intents, id(), &begin(), Some("uid:second"));
         assert!(
             second.error.is_none(),
@@ -7391,6 +7387,7 @@ mod tests {
         assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
         assert_eq!(intents.snapshot().pose, intents::PoseIntent::default());
         assert_eq!(intents.snapshot().command.head, [0.0; 4]);
+        assert_eq!(intents.snapshot().mouth, 0.0);
 
         let late_acquire = dispatch_with_peer(&state, &intents, id(), &begin(), Some("uid:first"));
         assert_eq!(
@@ -7427,6 +7424,7 @@ mod tests {
             active: true,
         });
         intents.set_head([0.4, 0.3, 0.2, 0.1]);
+        intents.set_mouth(0.6);
 
         // A socket-close guard from a superseded controller must not clear the current
         // controller's command or pose. This is the delayed-disconnect race seen with tabs.
@@ -7456,6 +7454,7 @@ mod tests {
             peer: "uid:first".into(),
         };
         drop(delayed_old_close);
+        assert_eq!(intents.snapshot().mouth, 0.6);
         assert_eq!(intents.snapshot().command.twist, [0.2, 0.0, 0.0]);
         assert_eq!(intents.snapshot().pose.body, [0.03, 0.02, 0.01]);
         assert_eq!(intents.snapshot().command.head, [0.4, 0.3, 0.2, 0.1]);
@@ -7477,12 +7476,15 @@ mod tests {
             "same-owner explicit re-entry also clears previously latched modes"
         );
 
+        assert_eq!(intents.snapshot().mouth, 0.0);
+        intents.set_mouth(0.8);
         let current_owner_close = ServoConnectionGuard {
             state: Arc::clone(&state),
             intents: Arc::clone(&intents),
             peer: "uid:second".into(),
         };
         drop(current_owner_close);
+        assert_eq!(intents.snapshot().mouth, 0.0);
         assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
         assert_eq!(intents.snapshot().pose, intents::PoseIntent::default());
         assert_eq!(intents.snapshot().command.head, [0.0; 4]);
@@ -7548,6 +7550,7 @@ mod tests {
             body: [0.01, 0.02, 0.03],
             active: true,
         });
+        intents.set_mouth(1.0);
         let move_call = proto::Call::RobotMove(proto::MoveParams {
             vx: 0.2,
             vy: 0.0,
@@ -7575,6 +7578,7 @@ mod tests {
             [0.01, 0.02, 0.03],
             "parking must not implicitly clear a separately-owned body mode"
         );
+        assert_eq!(intents.snapshot().mouth, 1.0, "zero twist preserves a held trigger");
 
         let relax = dispatch_with_peer(
             &state,
@@ -7584,6 +7588,7 @@ mod tests {
             Some("uid:safety-client"),
         );
         assert!(relax.error.is_none(), "relax overrides driver ownership");
+        assert_eq!(intents.snapshot().mouth, 0.0);
         assert_eq!(
             intents.take_power_request(),
             Some(intents::PowerRequest::Relax)
