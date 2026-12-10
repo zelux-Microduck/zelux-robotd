@@ -208,11 +208,25 @@ robotd, not local assumptions. After Agent restart it must query robotd and foll
 policy before writes. Unreachable/old robotd, expired session and peer mismatch are explicit errors;
 there is never a direct-UART fallback. Studio need not expose socket/device details.
 
+During a supported HD-1910 maintenance session, `servo.pose` starts at measured positions.
+The Agent checks all fifteen position modes and hardware limits before enabling a group.
+It advances at most two joints at a time. Each incremental goal is within 32 encoder
+ticks of both the latest measurement and the preceding command. Samples are spaced
+at least 40 ms apart during motion, including time spent reading and writing the bus.
+Feetech torque-on verifies the preloaded hold goal before enabling the selected IDs.
+Studio reports arrival after the final goals have been sent and two fresh samples place
+all joints within 16 ticks (1.4 degrees) of the targets. A joint from an earlier group
+can briefly drift outside that window. An error greater than 32 ticks, or a drift
+lasting 1.5 seconds, stops the move. On a stall, loss of feedback or loss of the requesting connection during
+motion, the Agent stops advancing and requests verified torque-off. An explicit stop,
+release or relax takes over the final torque state.
+
 ## Safety and failure rules
 
 1. One lease only; same-owner begin is idempotent, another owner gets `busy`.
 2. Reject/clear remote, policy and manual motion intents while debugging.
-3. Define refusal behaviour for fallen, unconfirmed emergency-stop and unhealthy bus; never auto-disable torque.
+3. Refusing entry or ending an idle lease preserves the existing torque state. A fault during a
+   running supported pose uses the verified torque-off procedure above.
 4. Use a bounded control-thread queue. Full/timeout fails visibly; IPC latency cannot block 50 Hz control.
 5. Agent/Studio disconnect uses finite TTL/heartbeat; expiry stops debug writes, samples actual state,
    then resumes control without torque-off or stale target replay.

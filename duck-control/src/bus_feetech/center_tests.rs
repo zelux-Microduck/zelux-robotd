@@ -93,6 +93,42 @@ fn test_bus(host: serialport::TTYPort, config: FeetechConfig) -> FeetechIo {
 }
 
 #[test]
+fn studio_torque_on_refuses_a_lost_hold_write_before_enabling() {
+    let (mut host, mut servo) = serialport::TTYPort::pair().unwrap();
+    host.set_timeout(Duration::from_millis(250)).unwrap();
+    servo.set_timeout(Duration::from_secs(2)).unwrap();
+    let (finish, keep_open) = std::sync::mpsc::channel();
+    let responder = std::thread::spawn(move || {
+        let mut read = [0; 9];
+        servo.read_exact(&mut read).unwrap();
+        assert_eq!(&read[4..8], &[0x82, 56, 2, ID]);
+        servo.write_all(&frame(&[0, 0x78, 0x05])).unwrap();
+        let mut write = [0; 11];
+        servo.read_exact(&mut write).unwrap();
+        assert_eq!(&write[4..10], &[0x83, 42, 2, ID, 0x78, 0x05]);
+        servo.read_exact(&mut read).unwrap();
+        assert_eq!(&read[4..8], &[0x82, 42, 2, ID]);
+        // The device dropped the broadcast and still has its previous goal.
+        servo.write_all(&frame(&[0, 0, 8])).unwrap();
+        keep_open.recv().unwrap();
+        assert_eq!(servo.bytes_to_read().unwrap(), 0, "unexpected torque write");
+    });
+    let mut bus = test_bus(host, FeetechConfig::default());
+    let result = bus.servo_maintenance(&duck_ipc_proto::ServoSessionCommand::SetTorque {
+        on: true,
+        servo_ids: vec![ID],
+    });
+    finish.send(()).unwrap();
+    responder.join().unwrap();
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("hold position readback mismatch")
+    );
+}
+
+#[test]
 fn native_receipt_matches_broadcast_counts_with_mirrored_legs_and_only_commits_on_success() {
     let (mut peer, host) = serialport::TTYPort::pair().unwrap();
     peer.set_timeout(Duration::from_secs(2)).unwrap();

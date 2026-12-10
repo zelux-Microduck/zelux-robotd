@@ -433,6 +433,15 @@ impl FeetechIo {
                     self.controller
                         .sync_write_raw_data(&ids, 42, &positions)
                         .map_err(|e| IoError::Bus(format!("set torque-on hold positions: {e}")))?;
+                    let holds = self
+                        .controller
+                        .sync_read_raw_data(&ids, 42, 2)
+                        .map_err(|e| IoError::Bus(format!("read torque-on hold positions: {e}")))?;
+                    if holds != positions {
+                        return Err(IoError::Bus(
+                            "torque-on hold position readback mismatch".into(),
+                        ));
+                    }
                 }
                 crate::hd1910::torque_ids(&mut self.controller, &ids, *on)?;
                 Ok(b"ok".to_vec())
