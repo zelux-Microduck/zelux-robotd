@@ -214,8 +214,12 @@ It advances at most two joints at a time. Each incremental goal is within 32 enc
 ticks of both the latest measurement and the preceding command. Samples are spaced
 at least 40 ms apart during motion, including time spent reading and writing the bus.
 Feetech torque-on verifies the preloaded hold goal before enabling the selected IDs.
-Studio reports arrival after the final goals have been sent and two fresh samples place
-all joints within 16 ticks (1.4 degrees) of the targets. A joint from an earlier group
+Studio reports arrival after issuing the exact final goals and confirming every joint
+on two fresh samples. The normal tolerance is 16 ticks (1.4 degrees). A residual of
+17–22 ticks also qualifies after 250 ms of stable position (within two ticks of its
+first reading), zero reported speed and at most 10% absolute reported load. Missing
+load or speed feedback disables this allowance. The same checks apply to joints
+already holding their final goals. A joint from an earlier group
 can briefly drift outside that window. An error greater than 32 ticks, or a drift
 lasting 1.5 seconds, stops the move. On a stall, loss of feedback or loss of the requesting connection during
 motion, the Agent stops advancing and requests verified torque-off. An explicit stop,
