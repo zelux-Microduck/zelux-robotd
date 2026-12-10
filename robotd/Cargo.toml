@@ -6,6 +6,7 @@ license.workspace = true
 description = "Robot control daemon — skeleton"
 
 [dependencies]
+zelux-audio-client = { path = "../zelux-audio-client" }
 duck-ipc-proto = { path = "../duck-ipc-proto" }
 duck-control = { path = "../duck-control" }
 robotd-params = { path = "../robotd-params" }
@@ -30,6 +31,7 @@ tokio = { workspace = true, features = [
 ] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+hound.workspace = true
 libc = "0.2"
 getrandom = "0.4"
 thiserror.workspace = true

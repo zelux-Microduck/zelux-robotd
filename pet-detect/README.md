@@ -3,15 +3,15 @@
 A tiny audio classifier that hears when the robot's head is being scratched (the onboard
 mic sits there). ~20 KB CNN over 40-band log-mel windows, sub-millisecond inference.
 
-Ported from `apirrone/microduck_pet_detect`; the arecord worker and the ambient sound
-sentry from the prototype's `pet_worker.rs` live here too, so everything that listens to
-the mic is one crate. `robotd` runs the worker (see `[audio]` in `deploy/robotd.toml`) and
-coos when petting starts.
+Ported from `apirrone/microduck_pet_detect`. The worker shares one 16 kHz mono
+S16_LE subscription from zeluxd between the classifier and the ambient sound sentry.
+Enable `[audio].pet_detect` in robotd's configuration to coo when petting starts.
 
-- **Library**: `PettingDetector` (streaming, hysteresis) and `worker::PetHandle`
-  (arecord subprocess + event channels).
-- **`pet-detect`** (binary): pipe `arecord -D plughw:aic3104,0 -f S16_LE -r 16000 -c 1 -t raw`
-  into it and watch the probability while you scratch the head.
+- **Library**: `PettingDetector` applies streaming hysteresis. `worker::PetHandle`
+  reconnects to the selected microphone and publishes events to robotd.
+- **`pet-detect`**: run `pet-detect --live` to watch the probability while you
+  scratch the head. It uses `ZELUX_AUDIO_SOCKET` or `/run/zelux-audio/audio.sock`.
+  For a recording, pipe raw mono 16 kHz S16_LE samples to its standard input.
 - **`pet-features`** (binary): dumps log-mel features of a WAV — the training side of the
   train/infer parity contract.
 - **`models/pet_detect.onnx`**: the trained model, shipped in the release as
@@ -20,14 +20,9 @@ coos when petting starts.
 ## Retraining
 
 `training/train.py` (PyTorch) extracts features THROUGH the `pet-features` binary — the
-same code path the robot runs, so there is no train/infer drift. Record data on the robot:
-
-```bash
-arecord -D plughw:aic3104,0 -f S16_LE -r 16000 -c 1 -d 30 /tmp/petting_01.wav
-```
-
-into `data/petting/` and `data/normal/` (walking, motors, ambient — anything that isn't
-petting; the recordings themselves are not vendored here), then:
+same code path the robot runs. Put labelled mono 16 kHz WAV recordings from the
+selected microphone in `data/petting/` and `data/normal/` (walking, motors, and
+ambient sound). Training recordings are kept outside the repository.
 
 ```bash
 cargo build --release -p pet-detect --bin pet-features

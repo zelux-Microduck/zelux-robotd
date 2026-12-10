@@ -302,9 +302,8 @@ mode = "walk"
 # stays quiet, and nothing here reaches a health verdict.
 # enabled = true
 
-# ALSA playback device — the TLV320AIC3104 codec that setup-board.sh brings up. The mic
-# worker captures from "<device>,0".
-# device = "plughw:aic3104"
+# zeluxd owns the selected speaker and microphone. ZELUX_AUDIO_SOCKET can
+# override /run/zelux-audio/audio.sock. Existing device keys are accepted for compatibility.
 
 # Where the voice bank lives.
 # bank = "/var/lib/robot/sounds"

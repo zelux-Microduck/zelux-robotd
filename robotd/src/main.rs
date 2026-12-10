@@ -18,6 +18,7 @@
 //! publishes and never calls into the loop — a wedged loop reports itself unhealthy rather
 //! than hanging the caller.
 
+mod audio_job;
 mod chorale;
 mod control;
 mod intents;
@@ -2246,18 +2247,18 @@ async fn control_loop<T: RobotIo>(
 
     // The voice, and the ear. Both optional equipment: a robot without a codec or a bank
     // walks identically — the player degrades to a debug line, and the mic worker is only
-    // spawned when configured, with its own retry loop when arecord flaps.
+    // spawned when configured, with its own retry loop when the audio agent reconnects.
     let mut voice = params
         .audio
         .enabled
-        .then(|| sound::Sound::new(params.audio.bank.clone(), params.audio.device.clone()));
+        .then(|| sound::Sound::new(params.audio.bank.clone(), zelux_audio_client::socket_path()));
     let pet: Option<pet_detect::worker::PetHandle> = if params.audio.enabled
         && params.audio.pet_detect_resolved(params.policy.mode)
         && let Some(model) = params.audio.pet_model_resolved()
         && model.exists()
     {
         match pet_detect::worker::PetHandle::spawn(pet_detect::worker::PetConfig {
-            alsa_device: params.audio.capture_device(),
+            audio_socket: zelux_audio_client::socket_path(),
             model_path: model.clone(),
             enter_threshold: params.audio.pet_enter_threshold,
             exit_threshold: params.audio.pet_exit_threshold,

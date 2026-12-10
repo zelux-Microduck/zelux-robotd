@@ -12,6 +12,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+zelux-audio-client = { path = "../zelux-audio-client" }
 anyhow = "1"
 clap = { workspace = true, features = ["derive"] }
 hound.workspace = true

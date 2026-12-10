@@ -3344,6 +3344,7 @@ dependencies = [
  "ort",
  "rustfft",
  "tracing",
+ "zelux-audio-client",
 ]
 
 [[package]]
@@ -3832,6 +3833,7 @@ dependencies = [
  "duck-control",
  "duck-ipc-proto",
  "getrandom 0.4.3",
+ "hound",
  "kinematics",
  "libc",
  "minisign",
@@ -3853,6 +3855,7 @@ dependencies = [
  "tracing-subscriber",
  "updater",
  "zstd",
+ "zelux-audio-client",
 ]
 
 [[package]]
@@ -4401,6 +4404,7 @@ dependencies = [
  "clap",
  "hound",
  "sha2 0.11.0",
+ "zelux-audio-client",
 ]
 
 [[package]]
@@ -5760,6 +5764,14 @@ dependencies = [
  "serde",
  "winnow 1.0.4",
  "zvariant",
+]
+
+[[package]]
+name = "zelux-audio-client"
+version = "0.15.0"
+dependencies = [
+ "serde_json",
+ "socket2",
 ]
 
 [[package]]

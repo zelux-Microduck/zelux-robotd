@@ -7,9 +7,10 @@
 //!
 //! Ported from `apirrone/microduck_pet_detect` unchanged in every number: the mel layout is
 //! the training contract, and the `pet-features` binary exists precisely so training and
-//! inference share this file. The arecord worker and the ambient sound sentry from the
+//! inference share this file. The audio subscription worker and the ambient sound sentry from the
 //! prototype's `pet_worker.rs` live in [`worker`].
 
+#[cfg(unix)]
 pub mod worker;
 
 use std::f32::consts::PI;
@@ -346,7 +347,7 @@ impl PettingDetector {
     }
 }
 
-/// i16 LE samples (what `arecord -f S16_LE` produces) to f32 in [-1, 1].
+/// Convert signed PCM samples to normalized f32 in [-1, 1].
 pub fn i16_to_f32(input: &[i16]) -> Vec<f32> {
     input.iter().map(|&s| f32::from(s) / 32768.0).collect()
 }

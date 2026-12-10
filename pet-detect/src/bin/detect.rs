@@ -2,7 +2,8 @@
 //! inference on stdout: `<ts_ms>\t<p>\t<state>`.
 //!
 //! ```text
-//! arecord -D plughw:aic3104,0 -f S16_LE -r 16000 -c 1 -t raw | pet-detect --model <onnx>
+//! pet-detect --live --model <onnx>
+//! pet-detect --model <onnx> < recording.s16le
 //! ```
 
 use std::io::Read;
@@ -20,6 +21,9 @@ use pet_detect::{PettingDetector, PettingDetectorConfig, WINDOW_SAMPLES, i16_to_
     version
 )]
 struct Args {
+    /// Subscribe to the live zeluxd microphone. The default reads raw PCM on stdin.
+    #[arg(long)]
+    live: bool,
     /// Path to the trained ONNX model.
     #[arg(
         long,
@@ -51,21 +55,41 @@ fn main() -> Result<()> {
 
     let start_t = Instant::now();
     let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
+    let mut reader: Box<dyn Read> = if args.live {
+        #[cfg(unix)]
+        {
+            Box::new(zelux_audio_client::subscribe(
+                &zelux_audio_client::socket_path(),
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(anyhow!("live capture requires the zeluxd Unix socket"));
+        }
+    } else {
+        Box::new(stdin.lock())
+    };
     let mut buf = [0u8; 4096];
     let mut i16_buf: Vec<i16> = Vec::with_capacity(2048);
 
+    let mut carry = 0;
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
+        let read = reader.read(&mut buf[carry..])?;
+        if read == 0 {
+            if carry != 0 {
+                return Err(anyhow!("partial i16 sample at end of input"));
+            }
             break;
         }
-        if !n.is_multiple_of(2) {
-            return Err(anyhow!("odd byte count, expected an i16 stream"));
-        }
+        let received = carry + read;
+        carry = received % 2;
+        let n = received - carry;
         i16_buf.clear();
         for chunk in buf[..n].as_chunks::<2>().0 {
             i16_buf.push(i16::from_le_bytes(*chunk));
+        }
+        if carry != 0 {
+            buf[0] = buf[n];
         }
         // Always audible: this reads a stream somebody is analysing, and a probability per
         // window — including the quiet ones — is the whole output. The live gate is

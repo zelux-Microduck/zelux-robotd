@@ -1,0 +1,11 @@
+[package]
+name = "zelux-audio-client"
+description = "Local PCM streams served by the Zelux device agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+socket2 = "0.6"

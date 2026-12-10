@@ -255,12 +255,7 @@ accept = true
 
 [audio]
 bank = "$STATE/sounds/DUCK"
-# plughw:aic3104 is the board's codec, and robotd passes it to aplay with -D, so on anything that is
-# not a robot every sound fails before ALSA's default is ever consulted. That failure is logged and
-# skipped by design, which is why a silent duck looks like a sound bug. No backticks in this comment:
-# the heredoc is unquoted so that $REPO expands, which means backticks run as commands — these three
-# words were being executed, and "plughw:aic3104: not found" is a confusing thing to read.
-device = "default"
+# Sound is sent to the host zeluxd socket when available.
 
 # Its own depth sensor. On a board this is /run/tofd/tof.sock and needs no saying; here every duck
 # has one and they must not share.
@@ -787,11 +782,7 @@ duck_port() { echo $((PORT + $1)); }
 # Debian 13 Trixie, the board's own userland, built unprivileged. Two things an Ubuntu host needs
 # and does not have: Debian's archive keyring, and apt not dropping to a `_apt` uid that the user
 # namespace cannot map — which leaves files nobody can delete.
-# What the container needs beyond a minimal Debian. `alsa-utils` is `aplay`, which `robotd` forks to
-# make a sound — without it the ducks sing silently, and by design that failure is logged and skipped.
-# `libasound2-plugins` is the ALSA-to-PulseAudio bridge, which is what lets several ducks be audible
-# at once rather than the first one holding the device.
-PACKAGES=systemd-sysv,dbus,libssl3,ca-certificates,alsa-utils,libasound2-plugins
+PACKAGES=systemd-sysv,dbus,libssl3,ca-certificates
 
 rootfs() {
     containers_or_die
@@ -888,10 +879,6 @@ stage() {
         cp "$REPO"/tof/systemd/sysusers.d/tofd.conf "$ROOTFS/usr/lib/sysusers.d/" 2>/dev/null || true
         cp "$REPO"/updater/systemd/sysusers.d/robot.conf "$ROOTFS/usr/lib/sysusers.d/" 2>/dev/null || true
         printf "g i2c -\n" > "$ROOTFS/usr/lib/sysusers.d/duck-sim-groups.conf"
-        # ALSA pointed at the host, so `aplay` reaches the machine speakers rather than a sound card
-        # the container does not have. Through the host audio server rather than /dev/snd, because
-        # that is what lets four ducks be audible at once.
-        printf "pcm.!default { type pulse }\nctl.!default { type pulse }\n" > "$ROOTFS/etc/asound.conf"
         # **Run now, not left to the container.** `systemd-sysusers.service` carries
         # `ConditionNeedsUpdate=/etc`, and staging writes /etc after /usr — so /etc looks newer, the
         # condition is not met, and the unit is skipped. The users then do not exist, `tofd.service`
@@ -933,13 +920,14 @@ boot() {
     stage
     start_body
 
-    # The host's audio server, if there is one. A duck with no speaker is not an error — on a board
-    # `robotd` logs a failed `aplay` and carries on — so this is offered rather than required.
-    AUDIO_BIND=""
-    if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native" ]; then
-        AUDIO_BIND="--bind=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native:/run/pulse-host"
+    # Expose only the broker socket to the simulated robot. The host agent
+    # selects the desktop output, and multiple simulated ducks can share it.
+    audio_socket=${ZELUX_AUDIO_SOCKET:-/run/zelux-audio/audio.sock}
+    if [ -S "$audio_socket" ]; then
+        set -- "--bind=$audio_socket:/run/zelux-audio/audio.sock"
     else
-        say "no host audio server — the ducks will sing silently"
+        set --
+        say "no zeluxd audio socket — the ducks will sing silently"
     fi
 
     # **One rootfs, one overlay per duck.** The base is read-only and each duck gets its own upper,
@@ -969,7 +957,6 @@ boot() {
 ExecStart=
 ExecStart=/opt/robot/daemon/current/bin/robotd --sim 127.0.0.1:$(duck_port "$i") --socket /run/duck/robotd.sock
 ExecStartPost=/bin/ln -sf /run/duck/robotd.sock /run/robotd.sock
-Environment=PULSE_SERVER=unix:/run/pulse-host
 CONF
         sudo mkdir -p "$upper/merged/etc/systemd/system/tofd.service.d"
         # `RestrictAddressFamilies=AF_UNIX` in the unit, because on a robot `tofd` talks to a bus
@@ -998,7 +985,7 @@ CONF
         # Singing is opt-in. Only this key: everything else resolves from the release, which is
         # the reason to boot a container in the first place.
         sudo mkdir -p "$upper/merged/etc/robot"
-        printf '[chorale]\naccept = true\n\n[audio]\ndevice = "default"\n' \
+        printf '[chorale]\naccept = true\n' \
             | sudo tee "$upper/merged/etc/robot/robotd.toml" >/dev/null
         # A voice of its own — the chorale id comes from the bank seed, so ducks sharing a bank
         # share an id and drop each other as their own reflection.
@@ -1011,7 +998,7 @@ CONF
         sudo systemd-run --collect --unit="$name" --quiet \
             systemd-nspawn -D "$upper/merged" --machine="$name" --boot \
             --hostname="$name" --resolv-conf=copy-host \
-            --bind="$upper/run:/run/duck" $AUDIO_BIND
+            --bind="$upper/run:/run/duck" "$@"
         i=$((i + 1))
     done
 

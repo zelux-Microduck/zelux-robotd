@@ -5,11 +5,9 @@
 //! bank in place, idempotently. Everything else is bench tooling: hear a seed before it
 //! ships, regenerate a bank by hand, print the personality behind a voice.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sounds::{BANK_VERSION, Personality, chorale, hardware_seed, render, render_all, to_wav};
 
@@ -46,16 +44,16 @@ enum Cmd {
         #[arg(long)]
         seed: Option<u32>,
     },
-    /// Synthesize one sound and play it through aplay.
+    /// Synthesize one sound and play it through the device audio agent.
     Play {
         tag: String,
         #[arg(long)]
         seed: Option<u32>,
         #[arg(long, default_value_t = 0)]
         variant: u32,
-        /// ALSA device; the robot's codec by default.
-        #[arg(long, default_value = "plughw:aic3104")]
-        device: String,
+        /// Legacy device argument. The machine profile selects the output in zeluxd.
+        #[arg(long, hide = true)]
+        device: Option<String>,
     },
     /// Audition the live theremin voice: a scripted hand sweep through the streaming synth.
     ///
@@ -71,9 +69,9 @@ enum Cmd {
         seed: Option<u32>,
         #[arg(long, default_value_t = 0)]
         variant: u32,
-        /// ALSA device; the robot's codec by default.
-        #[arg(long, default_value = "plughw:aic3104")]
-        device: String,
+        /// Legacy device argument. The machine profile selects the output in zeluxd.
+        #[arg(long, hide = true)]
+        device: Option<String>,
     },
     /// The duck chorale, on a laptop: several ducks singing one piece in four parts.
     ///
@@ -109,9 +107,9 @@ enum Cmd {
         /// driver, which is the target; `--rolloff 0` renders for a full-range system instead.
         #[arg(long, default_value_t = 300.0)]
         rolloff: f64,
-        /// ALSA device; the robot's codec by default.
-        #[arg(long, default_value = "plughw:aic3104")]
-        device: String,
+        /// Legacy device argument. The machine profile selects the output in zeluxd.
+        #[arg(long, hide = true)]
+        device: Option<String>,
     },
     /// Make sure this robot's voice bank exists and is current — render it if not.
     ///
@@ -163,29 +161,30 @@ fn show(p: &Personality) {
     println!("  speed              {:.2}", p.speed);
 }
 
-/// Pipe a rendered buffer into `aplay`, falling back to the default device off the robot.
-fn play_pcm(buf: &[f32], device: &str) -> Result<()> {
-    let play = |device: Option<&str>| -> Result<bool> {
-        let mut cmd = Command::new("aplay");
-        cmd.args(["-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r"])
-            .arg(sounds::SR.to_string());
-        if let Some(d) = device {
-            cmd.args(["-D", d]);
-        }
-        let mut child = cmd.stdin(Stdio::piped()).spawn().context("running aplay")?;
-        let pcm: Vec<u8> = sounds::synth::to_i16(buf)
-            .iter()
-            .flat_map(|s| s.to_le_bytes())
-            .collect();
-        if let Some(stdin) = child.stdin.as_mut() {
-            stdin.write_all(&pcm)?;
-        }
-        Ok(child.wait()?.success())
-    };
-    if !play(Some(device))? && !play(None)? {
-        bail!("aplay failed on both {device} and the default device");
+/// Audition via the same owner as the robot. File rendering also works off-board.
+fn play_pcm(buf: &[f32], device: Option<&str>) -> Result<()> {
+    if device.is_some() {
+        eprintln!("--device is deprecated; configure the output in zeluxd");
     }
-    Ok(())
+    #[cfg(unix)]
+    {
+        let socket = zelux_audio_client::socket_path();
+        let mut playback = zelux_audio_client::Playback::open(&socket, sounds::SR, 1)
+            .with_context(|| format!("connecting to the audio agent at {}", socket.display()))?;
+        for chunk in buf.chunks(4096) {
+            let bytes: Vec<u8> = sounds::synth::to_i16(chunk)
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect();
+            playback.send(&bytes)?;
+        }
+        Ok(playback.finish()?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = buf;
+        anyhow::bail!("audition requires the zeluxd Unix socket; use file rendering on this host")
+    }
 }
 
 /// A scripted hand gesture, rendered through the live synth at the real frame rate.
@@ -306,7 +305,7 @@ fn main() -> Result<()> {
             device,
         } => {
             let p = Personality::from_seed(resolve_seed(seed)?);
-            play_pcm(&render(&tag, &p, variant)?, &device)?;
+            play_pcm(&render(&tag, &p, variant)?, device.as_deref())?;
         }
         Cmd::Theremin {
             out,
@@ -321,7 +320,7 @@ fn main() -> Result<()> {
                     to_wav(&buf, &path)?;
                     println!("wrote {}", path.display());
                 }
-                None => play_pcm(&buf, &device)?,
+                None => play_pcm(&buf, device.as_deref())?,
             }
         }
         Cmd::Chorale {
@@ -408,7 +407,7 @@ fn main() -> Result<()> {
                     to_wav(&mix, &path)?;
                     println!("wrote {}", path.display());
                 }
-                None => play_pcm(&mix, &device)?,
+                None => play_pcm(&mix, device.as_deref())?,
             }
         }
         Cmd::EnsureBank { dir, force, seed } => {

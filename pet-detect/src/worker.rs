@@ -1,15 +1,7 @@
-//! The mic, as a background worker: `arecord` → petting classifier + ambient sound sentry.
-//!
-//! The audio source is an `arecord` subprocess rather than an in-process ALSA binding — the
-//! same pattern the standalone `pet-detect` binary documents, and no new native dependency.
-//! The capture device is single-client, so everything that analyses the mic shares this one
-//! stream.
-//!
-//! Ported from the prototype's `pet_worker.rs`; `println!` diagnostics became `tracing`.
-
+//! The microphone worker subscribes to zeluxd PCM for petting and ambient sound detection.
 use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -196,8 +188,8 @@ impl SoundSentry {
 }
 
 pub struct PetConfig {
-    /// ALSA capture device passed to arecord.
-    pub alsa_device: String,
+    /// Local socket of the agent that owns the microphone.
+    pub audio_socket: PathBuf,
     /// Path to the trained ONNX model.
     pub model_path: PathBuf,
     /// Probability above which petting starts.
@@ -210,7 +202,7 @@ impl Default for PetConfig {
     fn default() -> Self {
         let lib = PettingDetectorConfig::default();
         Self {
-            alsa_device: "plughw:aic3104,0".into(),
+            audio_socket: zelux_audio_client::socket_path(),
             model_path: PathBuf::from("/opt/robot/daemon/current/models/pet_detect.onnx"),
             enter_threshold: lib.enter_threshold,
             exit_threshold: lib.exit_threshold,
@@ -248,11 +240,11 @@ impl PetHandle {
         let (tx, rx) = mpsc::channel();
         let (tx_sound, rx_sound) = mpsc::channel();
         let sd = shutdown.clone();
-        let dev = config.alsa_device.clone();
+        let socket = config.audio_socket;
 
         let join = thread::Builder::new()
             .name("pet-worker".into())
-            .spawn(move || worker_loop(&dev, detector, &tx, &tx_sound, &sd))
+            .spawn(move || worker_loop(&socket, detector, &tx, &tx_sound, &sd))
             .expect("spawn pet worker");
 
         Ok(Self {
@@ -281,12 +273,7 @@ impl PetHandle {
     }
 }
 
-/// Backoff between restarts of a capture that will not stay up: doubling from 250 ms to a
-/// cap. A board where `arecord` exists but the codec does not — `configure_audio` fails soft
-/// at every step, so a failed DKMS build leaves exactly that — makes `arecord` exit
-/// immediately on every spawn. Without a backoff on *that* path (the original only slept
-/// when the `arecord` binary itself was missing) the worker fork/execs as fast as the CPU
-/// allows for the life of the daemon, with a `warn!` per iteration into the journal.
+/// Back off on connection refusal, handshake failure, and broken subscriptions.
 const RESTART_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -299,7 +286,7 @@ const RESTART_HEALTHY: Duration = Duration::from_secs(5);
 const RESTART_QUIET_AFTER: u32 = 5;
 
 fn worker_loop(
-    alsa_device: &str,
+    socket: &std::path::Path,
     mut detector: PettingDetector,
     tx: &Sender<PettingEvent>,
     tx_sound: &Sender<SoundEvent>,
@@ -309,13 +296,11 @@ fn worker_loop(
     let mut failures: u32 = 0;
     while !shutdown.load(Ordering::Acquire) {
         let started = Instant::now();
-        match spawn_arecord(alsa_device) {
+        match zelux_audio_client::subscribe(socket) {
             Ok(mut c) => {
                 if let Err(e) = pump(&mut c, &mut detector, &mut sentry, tx, tx_sound, shutdown) {
                     log_restart(failures, &e.to_string());
                 }
-                let _ = c.kill();
-                let _ = c.wait();
             }
             Err(e) => log_restart(failures, &e.to_string()),
         }
@@ -329,7 +314,7 @@ fn worker_loop(
             .min(RESTART_BACKOFF_MAX);
         if failures == RESTART_QUIET_AFTER {
             tracing::warn!(
-                device = alsa_device,
+                socket = %socket.display(),
                 ?backoff,
                 "pet worker: the mic will not stay up — retrying quietly from here"
             );
@@ -344,9 +329,9 @@ fn worker_loop(
 
 fn log_restart(failures: u32, error: &str) {
     if failures < RESTART_QUIET_AFTER {
-        tracing::warn!(error, "pet worker: restarting arecord");
+        tracing::warn!(error, "pet worker: reconnecting mic subscription");
     } else {
-        tracing::debug!(error, "pet worker: restarting arecord");
+        tracing::debug!(error, "pet worker: reconnecting mic subscription");
     }
 }
 
@@ -363,41 +348,22 @@ fn sleep_unless_shutdown(total: Duration, shutdown: &Arc<AtomicBool>) -> bool {
     !shutdown.load(Ordering::Acquire)
 }
 
-fn spawn_arecord(device: &str) -> Result<Child> {
-    Ok(Command::new("arecord")
-        .args([
-            "-D", device, "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?)
-}
-
 fn pump(
-    child: &mut Child,
+    stream: &mut UnixStream,
     detector: &mut PettingDetector,
     sentry: &mut SoundSentry,
     tx: &Sender<PettingEvent>,
     tx_sound: &Sender<SoundEvent>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("arecord stdout missing"))?;
     let mut buf = [0u8; 4096];
     let mut i16_buf: Vec<i16> = Vec::with_capacity(2048);
 
     while !shutdown.load(Ordering::Acquire) {
-        let n = stdout.read(&mut buf)?;
-        if n == 0 {
-            return Err(anyhow::anyhow!("arecord stdout closed (EOF)"));
-        }
-        if !n.is_multiple_of(2) {
-            return Err(anyhow::anyhow!("odd byte count from arecord"));
-        }
+        // Stream sockets may split 16-bit samples between reads.
+        stream.read_exact(&mut buf)?;
         i16_buf.clear();
-        for chunk in buf[..n].as_chunks::<2>().0 {
+        for chunk in buf.as_chunks::<2>().0 {
             i16_buf.push(i16::from_le_bytes(*chunk));
         }
         let samples = i16_to_f32(&i16_buf);
@@ -417,7 +383,7 @@ fn pump(
         }
         // Ambient sound events off the same stream, muted while petting (head scratches
         // are LOUD on this mic) + a short hangover. Read off the detector rather than
-        // tracked here: a Start..End session spans many seconds, and `arecord` can flap
+        // tracked here: a Start..End session spans many seconds, and a subscription can reconnect
         // inside one. The detector survives a restart (it is owned by `worker_loop`), so a
         // local copy would come back `false` mid-session — and no second `Start` would ever
         // re-arm it, leaving the sentry emitting head-scratch noise as `Voice` events until
