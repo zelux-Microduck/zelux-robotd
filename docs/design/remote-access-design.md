@@ -1,5 +1,7 @@
 # Remote access — an account, and a rendezvous behind it
 
+> The Hugging Face sign-in, rendezvous service and deployment milestones in this document belong to the upstream Microduck remote-access project. [Import provenance](../../UPSTREAM.md)
+
 Status: draft · Date: 2026-09-02 · Owner: pierre
 
 How a duck is reached from outside the LAN. [`remote-webrtc.md`](remote-webrtc.md) §7 states the

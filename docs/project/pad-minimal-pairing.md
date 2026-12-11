@@ -1,5 +1,7 @@
 # The minimal setup a gamepad bonds under
 
+> The upstream Microduck pairing tests used Radxa Zero 3W boards and the Xbox controller identified below. [Upstream document](https://github.com/pollen-robotics/microduck/blob/a299eb30ff6bb14783152582192cf29c7fbb548a/docs/project/pad-minimal-pairing.md)
+
 Recorded 2026-08-18, on Radxa Zero 3W `50:37:CD:16:2A:39`, with an Xbox Wireless Controller
 `78:86:2E:92:47:67`. Confirmed on a second Zero 3W with the same card.
 

@@ -1,5 +1,7 @@
 # Updating a robot from a phone
 
+> This is the upstream Microduck team’s report on Bluetooth updates. Its delivery status and remaining board tests refer to the upstream phone client and updater. [Upstream document](https://github.com/pollen-robotics/microduck/blob/baf912e236f943b965dc6d4e3d72ea51bf11adca/docs/project/update-over-ble.md)
+
 Status: shipped, not yet run on a board · Date: 2026-08-19 · Owner: pierre
 
 The update path over Bluetooth was most of the way there and nobody had driven it. `btd` already

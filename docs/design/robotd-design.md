@@ -1,32 +1,16 @@
 # `robotd` — the control loop
 
-Status: draft · Date: 2026-08-20 · Owner: pierre
+The original design (draft dated 2026-08-20, owner: pierre) describes the Radxa, Dynamixel and alpha-policy runtime. Its rollout milestones and historical measurements belong to upstream Microduck. [Upstream design](https://github.com/pollen-robotics/microduck/blob/ba2e4175ab7fa9ff303c5cb5c7989484a7f0d5b2/docs/design/robotd-design.md) · [Upstream roadmap](../project/roadmap.md)
 
-> 2026-11-15 planning correction: the current user-confirmed device is a shared-bus
-> IMU-DXL, not an independent I²C IMU. The existing IPC implementation described
-> below is a separate path. Initial shared-bus adapter code is now present but
-> has not been compiled or hardware-validated here. See the
-> [IMU-DXL adaptation plan](imu-dxl-adaptation-plan.md) for model-specific decoding,
-> single-owner bus scheduling, and revised acceptance criteria.
+Feetech bus support came with the imported hardware-adaptation branch. ZELUX added the HD1910 walking and recovery profiles, Studio maintenance sessions and selectable IMU sources. [Import provenance](../../UPSTREAM.md) · [HD1910 policy adapter](hd1910-policy-adapter.md) · [Studio maintenance](servo-studio-session.md) · [Orange Pi/B1 acceptance](../qingmu-b1.md)
 
-Implements the `robotd` row of [`architecture.md`](architecture.md) §1 and covers
-[`roadmap.md`](../project/roadmap.md) M3. The prototype being absorbed is
-[`apirrone/microduck_runtime`](https://github.com/apirrone/microduck_runtime), referred to
-throughout as *the runtime*.
+In the historical sections below, *the runtime* refers to the prototype that upstream was replacing. [apirrone/microduck_runtime](https://github.com/apirrone/microduck_runtime)
 
-**The alpha servo variant and Radxa remain the supported motion target.** IMU hardware is now
-independent: the default source is the `zelux.robotd-imu/v1` local IPC contract published by the
-selected device driver. The original v2 `imu_to_dxl` board remains available as the explicit
-`bus.imu.source = "embedded"` compatibility mode. Every shipped policy is `alpha_*`; the wheeled
-configuration survives as one params switch — `policy.mode = "roller"` (§4.2) — because what it
-selects is a policy set and a tuning preset, not a hardware variant.
+The upstream alpha configuration used the Radxa and its `alpha_*` policy set. On ZELUX, an independent IMU driver can publish the `zelux.robotd-imu/v1` IPC stream. For a Qingmu IMU sharing the servo UART, `robotd` reads the device through the `imu-dxl` backend. The original Dynamixel v2 board uses `bus.imu.source = "embedded"`. See [IMU selection and mounting](imu-dxl-adaptation-plan.md).
 
 ## 1. The shape of it
 
-One process, one motor serial bus, one 50 Hz loop. By default the loop reads the fifteen joint
-servos only, takes orientation from the independently selected IMU producer over local IPC,
-decides fifteen joint targets, and writes them back. The legacy embedded mode includes the IMU
-board in the serial transaction. Everything else — clients, health, telemetry — hangs off that
+One process owns the motor bus and runs the 50 Hz loop. It reads fifteen joints and the selected IMU source, computes joint targets, and writes the targets to the bus. Everything else — clients, health, telemetry — hangs off that
 loop without ever being able to block it.
 
 ### 1.1 The bus, and who owns the port
@@ -35,7 +19,7 @@ Studio servo calibration is brokered through `robotd` IPC; the Device Agent must
 servo UART. See the [Studio servo-session contract](servo-studio-session.md).
 
 On a Sunxi UART whose device tree reports its FIFO capacity, Feetech sync reads
-request only as many complete replies as fit in that FIFO at once. On the Zero 3W,
+request only as many complete replies as fit in that FIFO at once. On the Orange Pi Zero 3W,
 three 21-byte feedback packets fit in UART0's 64 bytes. Reading all fifteen joints
 takes five groups under one transaction deadline. A missing or invalid reply
 discards the entire snapshot, including any completed groups.
@@ -74,9 +58,7 @@ and a page size of 1–16. The oldest timestamp on a page selects the preceding 
 Sampling uses a nonblocking buffer. Inspect timestamps for missed cycles. The CLI flags
 an incomplete export if newer frames evict the oldest page while reading.
 
-The fifteen servos share one UART. In the default configuration, `robotd` does not address an
-IMU on that UART; it reads orientation from the device-driver process. The old board can still
-be attached to the UART when `bus.imu.source = "embedded"` is explicitly selected:
+The diagram shows independent IMU input by IPC with the upstream Radxa/Dynamixel servo wiring. On the ZELUX Orange Pi with Feetech and a Qingmu B1, `robotd` also reads the IMU on the shared UART.
 
 ```text
  zeluxd / selected IMU driver ── zelux.robotd-imu/v1 ──► robotd control thread
@@ -91,7 +73,7 @@ be attached to the UART when `bus.imu.source = "embedded"` is explicitly selecte
                           left leg    neck · head · mouth        right leg
                           5 servos         5 servos                5 servos
 
- Legacy embedded mode only: append id 200 (`imu_to_dxl` v2) to the sync_read ID list.
+ Dynamixel embedded mode: append id 200 (`imu_to_dxl` v2) to the sync_read ID list.
 ```
 
 The independent IPC source keeps IMU hardware, bus ownership, driver selection, and control-loop
@@ -112,7 +94,7 @@ port separately:
   already moving the robot refuses a daemon startup or another `init`. `robot.init` and
   `robot.relax` remain the IPC methods (§3.3) for a running daemon; standalone `init` is the
   escape hatch for a robot whose daemon is not running.
-- **`serial-getty@ttyS2`** — Armbian runs a login console on UART2 by default, and an `agetty`
+- **`serial-getty@ttyS2` on the upstream Radxa image** — that image ran a login console on UART2 by default, and an `agetty`
   holding the port makes every servo invisible to everything else. `scripts/setup-board.sh`
   masks the unit; `fuser -v /dev/ttyS2` naming `agetty` is how that was found, and it is still
   the command that answers "who has the bus".
@@ -179,7 +161,7 @@ robotd-params/   the startup parameters: schema, defaults, validation (§4.2)
 kinematics/      the MJCF model, forward kinematics, head and hand chains
 odometry/        where the robot is, from foot contacts and the IMU
 sounds/          the voice: synthesis, per-robot personality, the chorale's score
-pet-detect/      the camera-side detector robotd polls, off the loop
+pet-detect/      the upstream head-scratch classifier, fed by zeluxd audio on ZELUX
 robotctl/        CLI
 padd/            gamepad → intents
 updater/         engine + updaterd
@@ -316,6 +298,8 @@ intended:
 ## 2. The control path
 
 ### 2.1 The bus layer and `RobotIo`
+
+The register values and adoption procedure below describe the upstream Dynamixel XL330 backend. Feetech HD1910 has its own [register setup and feedback units](hd1910-policy-adapter.md).
 
 A thin layer over `rustypot`: open, one combined `sync_read`, `sync_write` goal positions,
 torque enable, gains, the slow sensor read, and the startup register check. Written fresh
@@ -920,7 +904,7 @@ intents the loop already arbitrates.
 | `sound.rs` | the voice at play time — a cancellable PCM stream per effect, submitted to the local zeluxd audio socket outside the control loop | the module header |
 | `theremin.rs` | depth from `tofd` at 15 Hz → a note, a mouth opening, and a line of state, sampled by the 50 Hz loop and never waited on | the module header |
 | `chorale.rs` | several ducks singing one piece: the lowest id conducts, the conductor owns the seating, `btd` carries the beacons and does no thinking | the module header |
-| `pet-detect/` | a ~20 KB CNN over a 40-band log-mel window from the onboard mic, in its own worker | the crate header |
+| `pet-detect/` | an upstream audio classifier running in a worker that receives PCM from the microphone selected by zeluxd | [pet-detect](../../pet-detect/README.md) |
 
 Plus `soc.rs`, which reads the board's own thermal zones out of `sysfs` — not behind `RobotIo`,
 because it has to keep answering when the motor bus does not.
@@ -936,6 +920,8 @@ is to be *operable*, and that is the cheat sheet's job: [the voice], [the choral
 [the theremin]: ../robot/cheatsheet.md#play-the-duck-the-tof-theremin
 
 ## 5. Why it exists, and where it came from
+
+Sections 5–9 record the upstream project’s rollout, test criteria, design decisions and open items. ZELUX records its own [test conditions and results](../test-results/).
 
 ### 5.1 The goal, which is not "a good `robotd`"
 

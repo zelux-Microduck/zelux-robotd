@@ -15,6 +15,8 @@ tags:
 
 # microduck policy playground
 
+> This policy playground is an upstream Microduck Hugging Face Space. Its buttons and policies describe that demo. [Upstream document](https://github.com/pollen-robotics/microduck/blob/aff49c99bd716d6efbb611fea6d97c25f96afb00/spaces/policy-playground/README.md)
+
 Sign in, wake your duck up, press a trick. The trick is downloaded from the Hub onto the duck and
 run, and the card you pressed says which of those it is doing.
 

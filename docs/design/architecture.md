@@ -1,5 +1,7 @@
 # Robot Daemon — Overall Architecture
 
+> This is the upstream Microduck service architecture. For the services and hardware supplied with a ZELUX Orange Pi release, see the [ZELUX installation guide](https://github.com/zelux-Microduck/zelux-device-image/blob/main/docs/full-release.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/784e7bc256d8a13c5c75fc2cb59c2bfe4bbf4927/docs/design/architecture.md)
+
 Status: draft · Date: 2026-07-22 · Owner: pierre
 
 Sequencing and milestones live in [`roadmap.md`](../project/roadmap.md).

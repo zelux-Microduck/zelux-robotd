@@ -1,5 +1,7 @@
 # Cheat sheet
 
+> These commands target the upstream Microduck runtime and its companion services. For the ZELUX Orange Pi and its Studio controls, see the [ZELUX controller README](../../README.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/784e7bc256d8a13c5c75fc2cb59c2bfe4bbf4927/docs/robot/cheatsheet.md)
+
 `robotctl`, which runs on the robot. Every command here was taken from `--help` on the branch that
 ships it, not from memory.
 

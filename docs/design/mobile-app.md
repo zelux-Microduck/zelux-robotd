@@ -1,5 +1,7 @@
 # The phone app — what it is built from
 
+> The app and the implementation status below belong to Pollen Robotics’ `microduck-app`. ZELUX users operate the robot through Studio. [Upstream document](https://github.com/pollen-robotics/microduck/blob/8672bdecad91b8c725fa1b3ac05a7db9a5507012/docs/design/mobile-app.md)
+
 Status: built · Date: 2026-09-17 · Owner: pierre
 
 The owner's app: stand the robot up, put it on a wifi network, update it, sign it in, drive it, see

@@ -12,6 +12,8 @@ short_description: A duck's camera, processed on Hugging Face hardware.
 
 # microduck vision demo
 
+> This upstream Microduck Space demonstrates camera processing on Hugging Face hardware. The network and cost observations below describe the demo. [Upstream document](https://github.com/pollen-robotics/microduck/blob/291799efee8a4f75cd2982b1fd524e99ba6bd997/spaces/vision-demo/README.md)
+
 A robot on somebody's home network streams its camera to this Space as H.264, and OpenCV runs
 over each decoded frame here. Nothing is on the robot's network and no relay is involved.
 

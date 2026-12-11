@@ -1,5 +1,7 @@
 # WebRTC: sessions, signalling, and the control channel
 
+> This is the WebRTC session design for the upstream Microduck media stack. The peers and network tests described below use that stack. [Upstream document](https://github.com/pollen-robotics/microduck/blob/9f7783cef8fc9429c4107c56f148394b34397ac1/docs/design/remote-webrtc.md)
+
 How a phone, a browser or a server-side program drives and observes the robot over WebRTC.
 [`architecture.md`](architecture.md) §5 states the requirement; this owns the mechanism.
 

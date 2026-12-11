@@ -1,8 +1,10 @@
 # The policy manifest, schema 2
 
+> This is Microduck’s upstream manifest format. “Official set” below means `pollen-robotics/microduck-policies`. ZELUX’s HD1910 model selection is described in the [policy adapter](design/hd1910-policy-adapter.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/ba2e4175ab7fa9ff303c5cb5c7989484a7f0d5b2/docs/policy-manifest.md)
+
 What a `manifest.json` beside a microduck `.onnx` says, and what the robot does with each field.
 One vocabulary for two shapes: a **single-policy repo** (`<user>/microduck-<name>` on the Hub,
-one `policy.onnx`, the fields at the top level) and the **official set**
+one `policy.onnx`, the fields at the top level) and the **official upstream set**
 (`pollen-robotics/microduck-policies`, ten files, the same fields once per entry under
 `policies`). One reader understands both, and asking a publisher for something is "add a field",
 never "adopt our format".
@@ -103,6 +105,8 @@ example: no `duration_s`, so `--hold` is required, and its `command.idle` is wha
 drives.
 
 ## The official set
+
+This section describes the set published by Pollen Robotics.
 
 The same fields, once per entry, under `policies`, plus `file`. The live copy is
 `https://huggingface.co/pollen-robotics/microduck-policies/blob/main/manifest.json`; the set's

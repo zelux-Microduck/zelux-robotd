@@ -1,6 +1,8 @@
 # Simulation: the same daemons, a body in MuJoCo
 
-**Status:** built and in use. `robotd --sim`, `tofd --sim` and `mediad --sim-camera` are here, with
+> The 50 Hz run, sit-to-stand sequence and four-robot chorale below were reported in the upstream Microduck MuJoCo setup. ZELUX’s HD1910 trials have a separate [hardware record](https://github.com/zelux-Microduck/zelux-policies/blob/main/docs/HD1910-GROUND-RECOVERY.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/46a350a4ef97e87eb5598860d6e9fce8a825c5b2/docs/design/simulation.md)
+
+**Upstream simulation status:** built and in use. `robotd --sim`, `tofd --sim` and `mediad --sim-camera` are here, with
 `microduck_rl`'s `duck-body` serving the other half; the containers (§8), the ether (§5) and the
 per-duck cameras all run from `scripts/duck-sim`. Measured: the daemon holds `50.0 of 50.0 Hz · 0
 missed` against a MuJoCo body, detects a seated boot from the simulator's own joint angles, and

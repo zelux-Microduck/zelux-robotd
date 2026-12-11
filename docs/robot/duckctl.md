@@ -1,5 +1,7 @@
 # `duckctl` — every command
 
+> This is the upstream Microduck Bluetooth CLI guide. The client and first-boot pairing workflow below are part of the upstream phone and board setup. [Upstream document](https://github.com/pollen-robotics/microduck/blob/773a67dca564fff1baca1884d3780261b12171fa/docs/robot/duckctl.md)
+
 Talk to a robot from a laptop, with no network and no ssh. It is the phone app's stand-in, and the
 way to reach a robot that has never seen a wifi network.
 

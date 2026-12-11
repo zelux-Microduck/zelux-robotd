@@ -1,7 +1,6 @@
 # Slice 2 bring-up on hardware
 
-Notes from running slice 2 on a real robot. Everything below was observed on a Radxa Zero 3W,
-not inferred.
+The upstream Microduck team ran its slice 2 control-loop and update tests on a Radxa Zero 3W. [Upstream test record](https://github.com/pollen-robotics/microduck/blob/ef9162bb0188ace4de505e3fac52e2e4d6a19108/docs/project/slice-2-bringup.md)
 
 ## Status
 
@@ -10,15 +9,13 @@ an error, which killed the control thread and made `robot.health` blame the wron
 fixed: `duck-control::policy::catching_ort_panics` turns it into a `PolicyError`, so it takes
 the existing "hold the pose and report why" path.
 
-**Both are now closed on hardware.** The fix was exercised on the board by pointing `robotd` at
+**The upstream team closed both items on its Radxa board.** The fix was exercised on the board by pointing `robotd` at
 a 1.20.1 runtime through `ORT_DYLIB_PATH`: the loop kept ticking and health named the version
 mismatch, instead of a dead control thread reporting "has not completed a cycle yet". Slice 2
 then ran with inference in the tick, and `0.2.0` — the first release containing any of it — was
 installed from the stable channel.
 
-Nothing links to this file any more. It is kept as the record of what the board actually said;
-the reusable half is the recipe below, and [`cheatsheet.md`](../robot/cheatsheet.md) is where a command
-someone needs again should end up.
+The following procedure records how upstream reproduced the result on that board.
 
 ## What already works, verified on the board
 

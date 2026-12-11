@@ -16,6 +16,8 @@ tags:
 
 # microduck console
 
+> The sign-in flow and remote console below belong to the upstream Microduck Hugging Face Space. [Upstream document](https://github.com/pollen-robotics/microduck/blob/f46d9a08b29e3207c5c5174b0a1c19e634f1da82/mediad/webclient/space/README.md)
+
 Drives a duck that is not on your network. Sign in with Hugging Face, and the robots your account
 owns appear — the same console page the robot serves on its own LAN, reaching it through the
 rendezvous service instead of a WebSocket.

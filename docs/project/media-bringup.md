@@ -1,7 +1,6 @@
 # Media bring-up on hardware
 
-What a Radxa Zero 3W does about video. Everything below was observed on a board, not inferred —
-where something is still an assumption it says so.
+The upstream Microduck team measured video encoding on its Radxa Zero 3W. The observations and open assumptions below apply to that board and image. [Upstream experiment](https://github.com/pollen-robotics/microduck/blob/1b546dd46f75d463e0ebea30b8658b7a2a625630/docs/project/media-bringup.md)
 
 ## What this settles
 

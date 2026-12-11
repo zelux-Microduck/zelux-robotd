@@ -1,5 +1,7 @@
 # Robot Daemon Update System — Design
 
+> This is the upstream Microduck updater design. Its signing keys, release channels and image layout refer to that project. Orange Pi installations use the [ZELUX release guide](https://github.com/zelux-Microduck/zelux-device-image/blob/main/docs/full-release.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/15d41d4deec20af1769432a9b85e5844b148b101/docs/design/updater-design.md)
+
 Status: draft · Date: 2026-07-22 · Owner: pierre
 
 ## 1. Context

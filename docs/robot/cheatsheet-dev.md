@@ -1,5 +1,7 @@
 # Cheat sheet — dev board
 
+> These commands target the upstream Microduck development channel and its signing keys. For a ZELUX Orange Pi installation or upgrade, use the [ZELUX release guide](https://github.com/zelux-Microduck/zelux-device-image/blob/main/docs/full-release.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/2d6211582a7893cc643bdf796d90a82f5604d40f/docs/robot/cheatsheet-dev.md)
+
 The commands that only make sense on a board set up by
 [`install-dev.md`](install-dev.md). Everything a robot needs day to day is in
 [`cheatsheet.md`](cheatsheet.md).

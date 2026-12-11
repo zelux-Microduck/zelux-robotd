@@ -1,5 +1,7 @@
 # The simulated duck
 
+> This guide runs the upstream Microduck MuJoCo environment. Its example policies and multi-robot demos use the upstream simulation configuration. [Upstream document](https://github.com/pollen-robotics/microduck/blob/46a350a4ef97e87eb5598860d6e9fce8a825c5b2/docs/robot/simulation.md)
+
 A duck in MuJoCo, driven by the real daemons. You develop against it exactly as you develop against
 a robot on the desk: the same `robotd`, the same policies, the same 50 Hz loop, the same `robotctl`,
 the same console. Only the body is different.

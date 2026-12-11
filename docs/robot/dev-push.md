@@ -1,5 +1,7 @@
 # Build here, install on the board
 
+> This SSH push workflow and its build-time estimate come from the upstream Microduck development board. For a ZELUX Orange Pi installation or upgrade, use the [ZELUX release guide](https://github.com/zelux-Microduck/zelux-device-image/blob/main/docs/full-release.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/773a67dca564fff1baca1884d3780261b12171fa/docs/robot/dev-push.md)
+
 The loop between changing a line and watching the robot run it, with no push, no CI run and no
 tag. One command from a clone of this repo builds for the board, signs the result and installs it
 over ssh — about a minute on an incremental build, against several for a push plus a CI run.

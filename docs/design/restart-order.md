@@ -1,5 +1,7 @@
 # What restarts, and when
 
+> The units and restart sequence below belong to the upstream Microduck updater. They describe a board provisioned with that updater. [Upstream document](https://github.com/pollen-robotics/microduck/blob/2d6211582a7893cc643bdf796d90a82f5604d40f/docs/design/restart-order.md)
+
 The authoritative sequence for every path that moves the `current` symlink, and for boot. Written
 because "which daemon restarted, and at what point" has been answered three different ways from
 three different documents, and the answer decides how a skew is diagnosed.

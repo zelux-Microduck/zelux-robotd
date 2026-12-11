@@ -1,5 +1,7 @@
 # The App Path — `btd` and `configd`
 
+> Microduck’s upstream design for configuring a robot over Bluetooth. The mobile client, setup screens and milestones below belong to that project. [Import provenance](../../UPSTREAM.md)
+
 Status: draft · Date: 2026-08-04 · Owner: pierre
 
 How a phone configures a robot: wifi, name, reboot, version, and triggering an update.

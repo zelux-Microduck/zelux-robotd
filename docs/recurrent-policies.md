@@ -1,5 +1,7 @@
 # Recurrent ONNX policies
 
+> The LSTM export contract and rehearsal procedure below came from upstream Microduck. The timing section describes how to benchmark a Radxa board. For the model contract used on ZELUX HD1910, see the [policy adapter](design/hd1910-policy-adapter.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/159a315dc5b52752394dd2fbaaa536a6e4867d1a/docs/recurrent-policies.md)
+
 The runtime accepts feed-forward policies and the explicit-state LSTM export produced by
 mjlab/rsl_rl. Both consume the existing 61D observation and produce the same 14 raw joint
 actions at 50 Hz. Observation normalization must be baked into the exported model.

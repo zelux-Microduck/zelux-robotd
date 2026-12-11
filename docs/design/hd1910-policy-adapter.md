@@ -73,7 +73,7 @@ When a static hold already has torque and a confirmed write, Start keeps that ta
 
 During static stand-up, all joints follow the same interpolation toward HOME. Each joint's measured position limits how far the next command can advance. The controller takes a shorter step when only part of a control tick fits within the 4° lead and holds when the allowance is exhausted. A 1.5-second stall, a measured tracking error above 5°, or an eight-second HOME timeout ends the approach. The journal identifies the joint and measured and commanded angles on a stall or tracking error. The beak is excluded from stance tracking.
 
-The [four-posture validation plan](../ideas/hd1910-ground-recovery.md) defines the hardware acceptance cases. The [HD1910 acceptance record](../../../zelux-policies/docs/HD1910-GROUND-RECOVERY.md) documents each physical trial, its simulation results and the final settings on the tested duck. Update robotd, the Device Agent and Studio together to get the guarded web flow.
+The [four-posture validation plan](../ideas/hd1910-ground-recovery.md) defines the hardware acceptance cases. The [HD1910 acceptance record](https://github.com/zelux-Microduck/zelux-policies/blob/main/docs/HD1910-GROUND-RECOVERY.md) documents each physical trial, its simulation results and the final settings on the tested duck. Update robotd, the Device Agent and Studio together to get the guarded web flow.
 
 ## Verification and limits
 

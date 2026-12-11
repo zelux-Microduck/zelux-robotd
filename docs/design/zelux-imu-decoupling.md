@@ -17,8 +17,8 @@ The policy and safety code consume `ImuData` only. `ImuSource` supplies:
 - cumulative and consecutive stale-sample counts.
 
 `SplitImuIo<B, S>` composes the selected motor backend and IMU source. Motor commands always go
-to `B`; only IMU fields are replaced by `S`. The default `EmbeddedImuSource` preserves the original
-single-transaction Dynamixel behaviour.
+to `B`; only IMU fields are replaced by `S`. `EmbeddedImuSource` preserves the original
+Dynamixel transaction for the `embedded` configuration. For the current source choices and the Qingmu shared-bus path, see the [IMU adaptation guide](imu-dxl-adaptation-plan.md).
 
 ## Compatibility rule
 
@@ -26,7 +26,7 @@ Changing an IMU driver must not change joint ordering, policy observations, unit
 frames, or safety semantics. A source is eligible for motion only after `ready=true`. Stale or
 failed sources must never silently return the identity orientation as a live measurement.
 
-## Next adapters
+## Adapters proposed at the November 2026 split
 
 1. shared-memory/Unix-socket input for a supervised sensor service;
 2. direct I2C adapters for QMI8658, MPU6050 and ICM42688;

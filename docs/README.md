@@ -1,95 +1,33 @@
-# Docs
+# ZELUX 运动控制文档
 
-The [HD1910 policy adapter](design/hd1910-policy-adapter.md) owns the explicit
-explicit HD1910 walking/skills execution profiles and their deployment preflight.
+在 Orange Pi 上安装或升级整机软件，请使用 `zelux-device-image` 的 ARM64 发行包。Studio、设备 Agent、运动控制器、驱动和模型的安装步骤都在同一份指南里。[整机安装指南](https://github.com/zelux-Microduck/zelux-device-image/blob/main/docs/full-release.md)
 
-The [README](../README.md) is the front door — what a microduck is, and where to go. If you have
-one in front of you and want to drive it, start at the [cheat sheet](robot/cheatsheet.md).
+## ZELUX 控制器与验收
 
-[`faq.md`](faq.md) is the other front door: task-shaped questions from somebody building
-*against* a duck rather than changing it — running a model too heavy for the board, getting the
-camera into their own program, why a Space cannot connect.
+| 要查的问题 | 文档 |
+| --- | --- |
+| Studio 如何发起起身、行走、停止和卸力？ | [驾驶会话](design/driver-control-session.md) · [HD1910 策略与起身交接](design/hd1910-policy-adapter.md) |
+| 哪些躺姿已在实机上起身？ | [四向起身验收](https://github.com/zelux-Microduck/zelux-policies/blob/main/docs/HD1910-GROUND-RECOVERY.md)记录了 Orange Pi Zero 3W、青木 B1、普通脚 HD1910 样机的配置和逐方向表现。[最初的方案](ideas/hd1910-ground-recovery.md)保留了当时的验证目标。 |
+| 总线由谁持有，中位和关节 ID 如何处理？ | [控制循环及硬件后端](design/robotd-design.md) · [舵机维护会话](design/servo-studio-session.md) · [左右腿 ID 映射](design/servo-leg-id-mapping.md) |
+| IMU 从哪里读，B1 用什么单位？ | [IMU 接口](design/zelux-imu-decoupling.md) · [共享总线与安装方向](design/imu-dxl-adaptation-plan.md) · [B1 1030 固件实机验收](qingmu-b1.md) |
+| HD1910 的执行链与参考实现有哪些差异？ | [执行链对齐记录](design/hd1910-runtime-alignment.md) |
+| 中位读回、配置写入问题是怎样定位的？ | [HD1910 中位读回修复](design/servo-center-readback-fix-20261123.md) · [IMU 配置写入与部署修复](design/deployment-imu-write-fixes-20261118.md) |
+| 如何核对一次验证的范围？ | [IMU 阶段目标](design/imu-unified-delivery-goal.md) · [测试计划](test-plan/) · [测试记录与附件](test-results/)。各记录分别注明主机、模拟设备、总线台架或实机条件。 |
 
-It is also where a **publisher** starts: [`policy-manifest.md`](policy-manifest.md) is the
-contract for a `manifest.json` beside a microduck `.onnx`, and it owns every field. The design
-docs give the reasoning and point at it.
+仓库职责和开发入口见[项目首页](../README.md)。下方文档随 Microduck 硬件适配分支引入，原始项目、快照和许可证见[来源记录](../UPSTREAM.md)。
 
-## `robot/` — you have a robot
+## 上游设计参考
 
-| | |
-|---|---|
-| [`cheatsheet.md`](robot/cheatsheet.md) | Every `robotctl` command. |
-| [`pair-a-gamepad.md`](robot/pair-a-gamepad.md) | Once per pad: pairing mode, `pad pair`, and what to do when it will not bond. |
-| [`cheatsheet-dev.md`](robot/cheatsheet-dev.md) | The commands that need a dev board: branch builds, candidates, dev pushes. |
-| [`dev-push.md`](robot/dev-push.md) | Build on your machine and install on the board over ssh, with no CI run. |
-| [`simulation.md`](robot/simulation.md) | The simulated duck: `scripts/duck-sim`, the real daemons against a MuJoCo body, one duck or several in containers. |
-| [`duckctl.md`](robot/duckctl.md) | Every `duckctl` command — the robot from a laptop, over Bluetooth. |
-| [`install-dev.md`](robot/install-dev.md) | Setting up a board for development, from nothing. |
-| [`install-by-hand.md`](robot/install-by-hand.md) | The same install as separate commands, for testing one step at a time. |
+| Microduck 机制 | 设计文档 |
+| --- | --- |
+| 服务、IPC 与状态所有权 | [运行时架构](design/architecture.md) · [控制循环及 ZELUX 后续适配](design/robotd-design.md) |
+| 签名更新、重启与回滚 | [更新器](design/updater-design.md) · [重启顺序](design/restart-order.md) · [启动恢复](design/boot-recovery-net.md) |
+| 模型格式、发布渠道与推理 | [策略渠道](design/policy-channel-design.md) · [上游 manifest 格式](policy-manifest.md) · [循环神经网络策略](recurrent-policies.md) |
+| 手机配置、远程访问与视频 | [BLE 配置路径](design/app-path-design.md) · [上游手机应用](design/mobile-app.md) · [远程访问](design/remote-access-design.md) · [WebRTC 会话](design/remote-webrtc.md) · [网页控制台](design/webrtc-console.md) |
+| 仿真与行为设计 | [MuJoCo 架构](design/simulation.md) · [自主行为构想](ideas/autonomous_behavior.md) |
 
-## `design/` — you are changing the daemon
+## 上游操作与历史记录
 
-How it works and why. These change rarely; when behaviour and a design doc disagree, the doc is
-the bug.
-
-**One page owns a mechanism, and the others link to it.** The table below is that assignment: if a
-fact belongs to a page listed here, every other page says one sentence and points, rather than
-explaining it again. A fact written down in six places drifts in six directions, each of them locally
-reasonable — which is how six documents came to promise that `updaterd` and `btd` kept their old
-binaries until the next reboot, two releases after they stopped doing so, including the two pages
-someone reads while diagnosing exactly that. So when two documents disagree, the one that does not
-own the mechanism is the bug.
-
-| | |
-|---|---|
-| [`architecture.md`](design/architecture.md) | The service split, the IPC contract, state ownership, safety and authority. |
-| [`robotd-design.md`](design/robotd-design.md) | The control loop: the Dynamixel bus and who owns the port, the model, sensing, observations, policy, safety — and what else hangs off the tick. |
-| [`servo-studio-session.md`](design/servo-studio-session.md) | Studio's servo maintenance session over robotd IPC; robotd remains the sole owner of the servo bus. |
-| [`imu-dxl-adaptation-plan.md`](design/imu-dxl-adaptation-plan.md) | Shared-bus IMU-DXL adaptation and independent IPC sources; owns qingmu-a1/b1 nominal mounting plus Studio's five-pose body-alignment workflow. Latest calibration code has not been tested or deployed by user request; see [delivery milestone](design/imu-unified-delivery-goal.md) and [future acceptance plan](test-plan/imu-unified-acceptance-20261116.md). |
-| [`updater-design.md`](design/updater-design.md) | The update engine: verification, atomic swap, health gate, rollback, release format. |
-| [`policy-channel-design.md`](design/policy-channel-design.md) | Where the ONNX policies come from: the `policies` component, trying someone else's, and what `reset` puts back. |
-| [`restart-order.md`](design/restart-order.md) | Which unit restarts, at which step, on every path that moves `current` — and at boot. |
-| [`app-path-design.md`](design/app-path-design.md) | `btd` and `configd` — how a phone configures a robot over BLE. |
-| [`mobile-app.md`](design/mobile-app.md) | The phone app — what it is built from, and what the robot still owes it. The code is in [`microduck-app`](https://github.com/pollen-robotics/microduck-app). |
-| [`remote-webrtc.md`](design/remote-webrtc.md) | WebRTC sessions, signalling, and the control channel — how a peer drives and observes the robot. |
-| [`webrtc-console.md`](design/webrtc-console.md) | The WebRTC client: serving it from the robot, finding the robot, and what the page should be. |
-| [`remote-access-design.md`](design/remote-access-design.md) | Reaching a duck from outside the LAN: the Hugging Face account, the device flow, and the bridge to a rendezvous service. |
-| [`boot-recovery-net.md`](design/boot-recovery-net.md) | Falling back to golden when the release that booted cannot start its daemons. |
-| [`simulation.md`](design/simulation.md) | The twin: where the seam between daemon and body is, the body protocol, the fake radio, the containers, and what it is and is not a twin of. |
-
-Driver ownership, stop/exit/unload semantics and API 43 routing are owned by
-[driver-control-session.md](design/driver-control-session.md).
-
-## `project/` — you are running the project
-
-Dated records rather than reference. They describe a moment, and go stale on purpose.
-
-| | |
-|---|---|
-| [`roadmap.md`](project/roadmap.md) | Milestones, and what works today versus what is designed. |
-| [`ci-setup.md`](project/ci-setup.md) | One-time setup for the release pipeline: keys, secrets, rotation. |
-| [`install-path-gap.md`](project/install-path-gap.md) | Why four install-path bugs reached a board, and what closed it. Closed — the rule it taught is [`updater-design.md`](design/updater-design.md) §9.1. |
-| [`slice-2-bringup.md`](project/slice-2-bringup.md) | What a real Radxa Zero 3W did with slice 2. |
-| [`update-over-ble.md`](project/update-over-ble.md) | Driving the update path from a phone: what it turned up, and what rollback over a radio was decided on. |
-| [`media-bringup.md`](project/media-bringup.md) | What a Radxa Zero 3W does about video: the VPU, what MPP needs, and the two plugins that have to be built. |
-| [`pad-minimal-pairing.md`](project/pad-minimal-pairing.md) | The smallest board configuration a gamepad will bond under, found by taking one away at a time. |
-| [`idle-cpu.md`](project/idle-cpu.md) | What the daemons do when nobody is asking them to: four things that stopped, two that were measured and left alone, and what still wants a board. |
-| [`tof-on-demand.md`](project/tof-on-demand.md) | `tofd`'s idle 5% is nine parts head IMU to one part depth, and the IMU has no consumer. Why the laser and the unit were left alone and the IMU got a switch. |
-
-## `ideas/` — not designed yet
-
-Holding pens. Something that is going to need a design doc, written down before it has one, so the
-thinking is not lost and does not get mistaken for a decision.
-
-| | |
-|---|---|
-| [`autonomous_behavior.md`](ideas/autonomous_behavior.md) | The behavior stack: what the runtime's brain has to give up, and the ideas the chorale and theremin work left behind. |
-| [HD1910 地面起身与站立待命方案](ideas/hd1910-ground-recovery.md) | Feasibility of getting up from rest on the ground and waiting for an explicit walk command. |
-
-## Elsewhere
-
-| | |
-|---|---|
-| [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | Building, testing, repo layout, conventions, releasing. |
-| [`project/npu-bringup.md`](project/npu-bringup.md) | The duck detector on the RK3566's NPU: what runs, how to benchmark it, and the frame path that is still missing. |
-| [`../deploy/README.md`](../deploy/README.md) | What a robot image is configured with, and what provisioning actually does. |
+- **上游机器人操作**包括 [`robotctl`](robot/cheatsheet.md)、[手柄配对](robot/pair-a-gamepad.md)、[开发板命令](robot/cheatsheet-dev.md)、[开发构建推送](robot/dev-push.md)、[仿真操作](robot/simulation.md)、[蓝牙客户端](robot/duckctl.md)和[远程应用 FAQ](faq.md)。历史 Radxa 安装流程见[开发板安装](robot/install-dev.md)和[手工安装](robot/install-by-hand.md)。
+- **上游实验**包括 [Radxa 控制循环](project/slice-2-bringup.md)、[视频编码](project/media-bringup.md)、[RK3566 NPU](project/npu-bringup.md)、[手柄配对](project/pad-minimal-pairing.md)、[空闲 CPU](project/idle-cpu.md)和[头部传感器的 CPU 开销](project/tof-on-demand.md)。数据和结论对应各文记录的设备与条件。
+- **上游项目记录**包括[路线图](project/roadmap.md)、[安装路径复盘](project/install-path-gap.md)和[蓝牙更新](project/update-over-ble.md)。[签名 CI 说明](project/ci-setup.md)单独列出了本仓库在 2026-12-03 核对的配置。

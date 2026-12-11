@@ -1,5 +1,7 @@
 # Pair a gamepad
 
+> These pairing results and BlueZ workarounds concern Microduck’s upstream Radxa boards. The tested controllers and board configuration are recorded in the [pairing experiment](../project/pad-minimal-pairing.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/65c904a2f98890cb50aa1e1729242fa11a9e07f5/docs/robot/pair-a-gamepad.md)
+
 Once per pad. After this, `padd.service` drives whatever pad is connected, from boot — nothing to
 start, and nothing that dies with your ssh session.
 

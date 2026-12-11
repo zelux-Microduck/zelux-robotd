@@ -1,5 +1,7 @@
 # The NPU, and the duck detector on it
 
+> Microduck measured the detector on a Radxa Zero 3 with an RK3566 NPU. The latency, frame rates and driver setup below apply to that board. [Upstream document](https://github.com/pollen-robotics/microduck/blob/785614539b14d11e58082cc6ca6d23b9f44003d2/docs/project/npu-bringup.md)
+
 The RK3566 has a small INT8 NPU — 0.8 TOPS, one core. This is the record of putting a trained duck
 detector on it: what to run, what to expect, and what is still missing before a behaviour can use it.
 

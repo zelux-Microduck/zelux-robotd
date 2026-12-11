@@ -1,5 +1,7 @@
 # The Policy Channel — policies from the Hub
 
+> This is the upstream Microduck updater’s policy channel. ZELUX’s HD1910 model profiles and their requirements are documented in the [HD1910 policy adapter](hd1910-policy-adapter.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/ba2e4175ab7fa9ff303c5cb5c7989484a7f0d5b2/docs/design/policy-channel-design.md)
+
 Status: draft · Date: 2026-08-31 · Owner: pierre
 
 Where the ONNX policies come from, how someone tries one they did not train, and what

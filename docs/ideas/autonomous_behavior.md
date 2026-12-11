@@ -1,5 +1,7 @@
 # The autonomous behavior stack — what it inherits, and ideas waiting for it
 
+> These are upstream Microduck proposals for autonomous behavior. The experiments and planned ports refer to that project. [Upstream document](https://github.com/pollen-robotics/microduck/blob/fbf2ec0902e302e5f69b2fb9400008a73c23731c/docs/ideas/autonomous_behavior.md)
+
 The brain is the biggest untracked gap in the [parity audit] (§03): the runtime's
 `autonomous.rs` exists nowhere in the daemon and no design doc owns it yet. This file is the
 holding pen — what the port has to cover, and the ideas from the theremin/chorale work

@@ -1,5 +1,7 @@
 # The boot recovery net
 
+> This design describes boot recovery on an image provisioned with the upstream Microduck updater and its golden release. [Upstream document](https://github.com/pollen-robotics/microduck/blob/e47b7aafc8c60ea3fb3306e2ae0b399996e29990/docs/design/boot-recovery-net.md)
+
 What puts a robot back on a known-good release when the one it booted cannot start its daemons.
 
 This page owns the boot deadline and its predicate, the membership rule for the units it watches,

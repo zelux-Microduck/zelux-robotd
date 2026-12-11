@@ -1,5 +1,7 @@
 # Roadmap
 
+> This is a dated roadmap from the imported Microduck runtime. Its milestones, owners and delivery status describe that project. [ZELUX controller documentation](../README.md) [Import provenance](../../UPSTREAM.md)
+
 Status: rewritten · Date: 2026-08-26 (first written 2026-08-05) · Owner: pierre
 
 Companion to [`architecture.md`](../design/architecture.md) (what we're building) and

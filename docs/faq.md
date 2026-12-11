@@ -1,5 +1,7 @@
 # FAQ
 
+> These answers cover the upstream Microduck camera, WebRTC, Hugging Face Spaces and simulation stack. For the ZELUX controller, Studio and Orange Pi installation, start at the [ZELUX README](../README.md). [Upstream document](https://github.com/pollen-robotics/microduck/blob/481ab965d178253685d26a3785b91df276b34a18/docs/faq.md)
+
 Questions that come up when you want a duck to do something it does not do out of the box. The
 design docs say how the machinery works; this says which piece to reach for.
 

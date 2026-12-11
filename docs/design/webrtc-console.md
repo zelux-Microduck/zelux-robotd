@@ -1,5 +1,7 @@
 # The WebRTC client: from a test page to the robot's console
 
+> This design and its launch status refer to Microduck’s upstream WebRTC console. The dashboard shipped with the ZELUX Orange Pi package is Studio. [Upstream document](https://github.com/pollen-robotics/microduck/blob/9164c7623bf6d1bb2724bc047eb1c9c3620d022c/docs/design/webrtc-console.md)
+
 Status: landed · Date: 2026-08-25 · Owner: pierre
 
 `mediad/webclient/index.html` proved the transport. This is what turns it into something a person

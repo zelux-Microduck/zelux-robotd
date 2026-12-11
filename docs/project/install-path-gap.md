@@ -1,5 +1,7 @@
 # The install path had no test
 
+> This incident report covers failures and tests of the upstream Microduck installer. Its bug counts and closure date belong to that installer. [Upstream document](https://github.com/pollen-robotics/microduck/blob/8791b145b4979b2038b9f4b0154d8afb1d09b91c/docs/project/install-path-gap.md)
+
 Status: closed · Date: 2026-08-05, revised 2026-08-07 and 2026-08-11 · Owner: pierre
 
 Four bugs in a row reached a board, all in the install path, none caught by 418 tests or by

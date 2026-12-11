@@ -1,5 +1,7 @@
 # What the robot does when nobody is asking it to
 
+> Microduck’s upstream CPU investigation combined estimates from code, host measurements and a board measurement of the test pattern. The methods below identify the source of each figure. [Upstream document](https://github.com/pollen-robotics/microduck/blob/50164b8369e820e77316c5d9978fb47150f6ca4b/docs/project/idle-cpu.md)
+
 A duck sitting on a desk with no pad connected, no viewer, and nothing driving it still runs
 five daemons. This is what they were each doing in that state, what was changed, and — for the
 two candidates that were not — the numbers that say why.

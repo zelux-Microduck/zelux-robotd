@@ -1,14 +1,14 @@
 # HD1910 地面起身与站立待命方案
 
-**可行性讨论稿 · 2026-12-10**，适用于普通脚版 HD1910 MicroDuck 的网页虚拟手柄。
+**可行性讨论稿 · 2026-12-10**，适用于普通脚版 HD1910 MicroDuck 的网页虚拟手柄。下文保留方案提出时的判断。后续已在 Orange Pi Zero 3W、青木 B1、普通脚 HD1910 样机上按四个方向逐项验收，配置、观察结果和仿真条件见[实机记录](https://github.com/zelux-Microduck/zelux-policies/blob/main/docs/HD1910-GROUND-RECOVERY.md)。
 
-目标是让操作者按一次「站起来」，机器人从已支持的躺姿自行起身，稳定后显示「已站稳，等待行走」。此时可以松手等待，只有再按「开始走」才开放摇杆。现有 `velstand` 权重值得先做闭环验证。能支持哪些躺姿、站稳后如何保持，仍待实测。
+当时的目标是让操作者按一次「站起来」，机器人从已支持的躺姿自行起身，稳定后显示「已站稳，等待行走」。此时可以松手等待，只有再按「开始走」才开放摇杆。现有 `velstand` 权重值得先做闭环验证。能支持哪些躺姿、站稳后如何保持，仍待实测。
 
 ## 当前为什么需要人扶正
 
 网页的 Start 和「站起来」共用 `robot.init`。控制器把关节拉回 HOME，再用关节位置、速度和 IMU 就绪状态确认回中。机器人侧躺时，腿也可能到达 HOME。普通行走入口还会单独检查机体是否倒地，因此可能出现关节已归位、仍需人扶正的情况。[网页按钮](../../../zelux-studio/js/pages/pad.js) · [回中判据](../../robotd/src/trial_safety.rs) · [行走准入](../../robotd/src/main.rs)
 
-现有 `walk` 槽加载的 `velstand` 同时面向行走、零速度保持和倒地恢复。训练课程包含不同倒地方向，模型声明的进入姿态仍为 `standing`，且 `deployment_verified` 为 `false`。要验证的具体场景是**机体已静止躺地、舵机可能已卸力，从这个状态启动策略**。现有 `sitstand` 用于坐立切换，独立的 `stand` 权重标记为训练老师，HD1910 技能配置将其列为不可用。[行走模型清单](../../../zelux-policies/models/walk/manifest.json) · [训练契约](../../../zelux-policies/models/walk/deployment-contract.json) · [起身老师模型](../../../zelux-policies/models/stand/manifest.json) · [HD1910 技能配置](../../../zelux-policies/profiles/hd1910-skills-v1.json)
+现有 `walk` 槽加载的 `velstand` 同时面向行走、零速度保持和倒地恢复。训练课程包含不同倒地方向，模型声明的进入姿态仍为 `standing`，且 `deployment_verified` 为 `false`。要验证的具体场景是**机体已静止躺地、舵机可能已卸力，从这个状态启动策略**。现有 `sitstand` 用于坐立切换，独立的 `stand` 权重标记为训练老师，HD1910 技能配置将其列为不可用。[行走模型清单](https://github.com/zelux-Microduck/zelux-policies/blob/main/models/walk/manifest.json) · [训练契约](https://github.com/zelux-Microduck/zelux-policies/blob/main/models/walk/deployment-contract.json) · [起身老师模型](https://github.com/zelux-Microduck/zelux-policies/blob/main/models/stand/manifest.json) · [HD1910 技能配置](https://github.com/zelux-Microduck/zelux-policies/blob/main/profiles/hd1910-skills-v1.json)
 
 ## 一次「站起来」如何执行
 

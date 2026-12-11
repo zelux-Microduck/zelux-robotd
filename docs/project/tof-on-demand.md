@@ -1,5 +1,7 @@
 # The head sensors when nobody is looking
 
+> Microduck measured the head sensor and CPU usage on its Radxa Zero 3. The ZELUX note below explains which IMU feeds the walking controller. [Upstream experiment](https://github.com/pollen-robotics/microduck/blob/6944e8f4d0b1bda9db9a7cee4cfbdb4b984a292d/docs/project/tof-on-demand.md)
+
 `tofd` ranged a laser and read an IMU from boot to shutdown on every duck with the head module
 fitted, whether or not one process was subscribed to either stream. This started as "start the
 unit when it is needed and stop it after" and ended somewhere much smaller, by measuring at each
@@ -57,11 +59,7 @@ proxy it (`btd/src/route.rs:412`), the updater's degraded IPC declines it
 (`updater/src/ipc.rs:819`), and no daemon subscribes. It was added for the mapping work, which has
 not arrived. So the largest recurring cost in this daemon is a sensor read for nobody.
 
-Worth saying plainly what this is *not*: the walk policy's IMU is not `[head_imu]`. By default,
-the selected device driver publishes it to robotd over `zelux.robotd-imu/v1` IPC; the original
-`imu_to_dxl` v2 board on the Dynamixel bus remains available only with
-`bus.imu.source = "embedded"` (`duck-control/src/imu_source.rs`). Nothing here touches the
-control-loop IMU source, and nothing here can cost the policy an IMU sample.
+**ZELUX integration.** The walking controller reads its selected body IMU independently of `tofd`’s `[head_imu]` switch. On the Orange Pi/B1 configuration, `robotd` reads the B1 on the shared Feetech bus. See [IMU sources and mounting](../design/imu-dxl-adaptation-plan.md).
 
 ## What was decided
 
