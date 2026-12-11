@@ -687,6 +687,7 @@ fn main() -> std::process::ExitCode {
             let call = proto::Call::RobotEnable(proto::EnableParams {
                 on: false,
                 toggle: true,
+                stand_request_id: None,
             });
             match request(&mut stream, &mut next_id, &call) {
                 Err(e) => {

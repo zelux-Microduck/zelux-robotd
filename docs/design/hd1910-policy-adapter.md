@@ -53,6 +53,28 @@ Real low-voltage protection remains enabled. No physical cause of the previous s
 health.execution is additive/optional. Agent forwards it, Studio displays it read-only. Sensor
 health, parameter setup, home and authorization to move are separate concepts.
 
+## Ground recovery and standing standby (IPC API 49)
+
+On the regular-foot HD1910 walking profiles, the virtual controller uses `robot.standUp` on its retained driver connection. The response identifies one request. Follow `robot.health.execution.ground_recovery` for posture assessment, recovery, standing confirmation, standby or failure. Duplicate presses during a request reuse its ID. `robot.init` retains its joint-homing semantics.
+
+The control loop checks fresh joint and IMU feedback before arming from the measured pose. Each lying orientation has a separate acceptance entry in `[safety.ground_recovery].verified_postures`. The shipped list is empty. Enter only orientations qualified on the corresponding regular-foot hardware with the pinned HD1910 walk network. Controller or simulation tests alone do not qualify a physical start.
+
+An individual duck can rest diagonally on its side. Each entry under `[safety.ground_recovery.measured_starts]` stores a face's stationary body-frame `gravity` vector and optional `activation_ms`. The measured direction must be within 45° of the named face. To match, the sample must also be within 45° of that face and within 5° of the reference. By default a reference supplements the standard 30° face cone. Set `require_match = true` to accept that face only within the measured window, including starts inside the standard cone. The face must already be enabled and the usual 200 ms stillness check must pass. A matched reference may select a 1000–2000 ms initial policy blend. Other admitted starts use 2000 ms. Standing confirmation still requires upright feedback and at least two seconds of policy activation.
+
+While rising from a lying posture, each leg compares fresh feedback to its previous encoded write. After 200 ms continuously outside the default 0.35 rad tolerance, the controller holds that joint's last issued goal whenever the policy would push it farther ahead. The policy can still retract the goal. As the joint comes back within tolerance, the controller allows forward travel up to 2° beyond the tolerance from the current measurement until the policy request fits. This margin allows a stalled servo to trigger the existing tracking timeout. The per-joint `recovery_paced_mask` in `robot.walkTrace` identifies writes limited by this rule.
+
+After 300 ms continuously outside tolerance, the controller checks the most recent 100 ms. The joint must have moved at least 2° toward the target and reduced its absolute error by at least 2°, with the error still on the same side. The controller repeats this check every tick and stops on the first failed check, or at 600 ms if the joint is still outside tolerance. Once granted extra time, the joint clears that episode by returning at least 2° inside tolerance or staying within tolerance for 100 ms. A stricter configured tracking tolerance or duration takes precedence. Standing confirmation uses the strict recovery limits, and ordinary walking uses the configured walk limits.
+
+With `standby = "joint_hold"`, the controller checks upright posture, smoothly returns to HOME when needed, then verifies that the body and joints settle while holding. With `standby = "active_balance"`, the same walk network continues regulating posture with zero movement commands. `policy_active` reports that zero-command inference and `walk_ready` reports eligibility for a new driving request. Both modes gate motion on a fresh, explicit `robot.enable` carrying the matching `stand_request_id`. A failed request, lost driver connection or interrupted feedback requires a new operator action.
+
+In joint hold, walking requires fresh HOME confirmation. In active balance, the controller verifies the supporting leg angles, joint speeds, torso posture and zero-command outputs before transferring the running network to the driver. Its action history and target filter carry through to the first fresh joystick command.
+
+When a static hold already has torque and a confirmed write, Start keeps that target during assessment and uses it as the starting point of the HOME ramp. A joint settling under load can otherwise shift the commanded stance on every retry. After a feedback interruption during the ramp, a recent upright, stationary observation within the parking tracking tolerance can justify keeping the last issued static target. The request still fails and revokes walking permission.
+
+During static stand-up, all joints follow the same interpolation toward HOME. Each joint's measured position limits how far the next command can advance. The controller takes a shorter step when only part of a control tick fits within the 4° lead and holds when the allowance is exhausted. A 1.5-second stall, a measured tracking error above 5°, or an eight-second HOME timeout ends the approach. The journal identifies the joint and measured and commanded angles on a stall or tracking error. The beak is excluded from stance tracking.
+
+The [four-posture validation plan](../ideas/hd1910-ground-recovery.md) defines the hardware acceptance cases. The [HD1910 acceptance record](../../../zelux-policies/docs/HD1910-GROUND-RECOVERY.md) documents each physical trial, its simulation results and the final settings on the tested duck. Update robotd, the Device Agent and Studio together to get the guarded web flow.
+
 ## Verification and limits
 
 Unit/integration tests cover snapshot restore/partial failures, current feedback decoding, observation/action

@@ -295,6 +295,14 @@ mode = "walk"
 # ~10 s, so a load sag cannot trip it; reaching 6.6 requires a genuinely spent pack.
 # battery_empty_shutdown = true
 
+[safety.ground_recovery]
+# Ground starts accepted on this regular-foot HD1910 build with its pinned walk policy.
+# Qualify prone, supine, left_side and right_side separately in simulation and on hardware.
+# An empty list still permits the upright stand-and-wait flow.
+verified_postures = []
+# Use active_balance for a build verified to need the zero-speed walking policy in standby.
+standby = "joint_hold"
+
 [audio]
 # The robot's voice (the seeded synth bank under /var/lib/robot/sounds — rendered by the
 # release's postinstall, `sounds ensure-bank`) and its ear (the petting classifier on the

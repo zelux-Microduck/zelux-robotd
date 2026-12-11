@@ -247,6 +247,11 @@ pub const REGISTRY: &[Entry] = &[
     ),
     // ── [safety] ─────────────────────────────────────────────────────────────
     entry(
+        "safety.ground_recovery",
+        Kind::Record("verified_postures = []\nstandby = \"joint_hold\""),
+        "HD1910 verified ground starts, optional measured_starts (body gravity and activation_ms), and standby (joint_hold or active_balance)",
+    ),
+    entry(
         "safety.hd1910_walk",
         Kind::Record("max_velocity_deg_s = {}\nmax_tracking_error_deg = {}"),
         "HD1910 leg command rates (deg/s) and optional measured tracking tolerances (deg) with tracking_duration_ms",

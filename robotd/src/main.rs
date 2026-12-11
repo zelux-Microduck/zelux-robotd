@@ -21,6 +21,7 @@
 mod audio_job;
 mod chorale;
 mod control;
+mod ground_recovery;
 mod intents;
 mod params;
 mod park;
@@ -578,6 +579,11 @@ impl Drop for ServoConnectionGuard {
             // old socket closes. Only the current owner may install the disconnect barrier.
             if lease.owner.as_deref() == Some(&self.peer) {
                 lease.owner = None;
+                self.state
+                    .recovery
+                    .lock()
+                    .unwrap()
+                    .fail("driving connection disconnected");
                 self.intents.stop();
                 // Trial disable holds the measured pose; unlike native mode it does not
                 // request HOME. Losing a controller must not keep an unobserved gait running.
@@ -615,6 +621,7 @@ struct RobotState {
     /// nothing alike to whoever is deciding whether to charge the robot.
     battery_v: AtomicU64,
     execution: ArcSwapOption<proto::ExecutionHealth>,
+    recovery: Mutex<ground_recovery::Recovery>,
     walk_trace: Mutex<trial_safety::WalkTrace>,
     battery_raw_v: AtomicU64,
     battery_sample_us: AtomicU64,
@@ -832,6 +839,7 @@ impl RobotState {
             battery_v: AtomicU64::new(0),
             execution: ArcSwapOption::empty(),
             walk_trace: Mutex::new(trial_safety::WalkTrace::default()),
+            recovery: Mutex::default(),
             battery_raw_v: AtomicU64::new(0),
             battery_sample_us: AtomicU64::new(0),
             motor_max_c: AtomicU64::new(0),
@@ -1055,6 +1063,12 @@ impl RobotState {
     }
 
     fn safe_to_restart(&self) -> proto::SafeToRestartResult {
+        if self.recovery.lock().unwrap().active() {
+            return proto::SafeToRestartResult {
+                safe: false,
+                reason: Some("ground recovery owns the standing posture".into()),
+            };
+        }
         if self.force_busy {
             return proto::SafeToRestartResult {
                 safe: false,
@@ -2063,10 +2077,17 @@ async fn control_loop<T: RobotIo>(
     let mut trial_previous_target = DEFAULT_POSITION;
     let mut walk_guard = trial_safety::WalkGuard::default();
     let walk_limits = hd1910_walk_limits(&params.safety.hd1910_walk);
+    let recovery_limits = ground_recovery::limits(&walk_limits, false);
+    let rising_limits = ground_recovery::limits(&walk_limits, true);
     let mut last_issued: Option<[f64; NUM_JOINTS]> = None;
     let mut recording_walk = false;
     let mut parking: Option<park::Park> = None;
-    let mut trial_activation: Option<(Instant, [f64; NUM_JOINTS])> = None;
+    let mut trial_activation: Option<(Instant, [f64; NUM_JOINTS], Duration)> = None;
+    let mut recovery_was_active = false;
+    let mut recovery_was_policy = false;
+    let mut recovery_request_id = 0;
+    let mut recovery_feedback = None;
+    let mut balance_drive = false;
     let mut trial_fault: Option<String> = None;
     let mut trial_homed = false;
     let mut trial_home_samples = 0u32;
@@ -2445,8 +2466,11 @@ async fn control_loop<T: RobotIo>(
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
         let mut snapshot = intents.snapshot();
+        if !snapshot.enabled || !was_driving || maintenance_at_tick_start {
+            balance_drive = false;
+        }
         if trial && snapshot.enabled {
-            if !bringup.trial_runtime_ready(trial_homed) {
+            if !bringup.trial_runtime_ready(trial_homed || balance_drive) {
                 intents.set_enabled(false);
                 snapshot.enabled = false;
                 trial_fault = Some("initialize to home before enabling".into());
@@ -3080,7 +3104,7 @@ async fn control_loop<T: RobotIo>(
             },
         };
 
-        let command = if policy_cfg.profile.is_hd1910() {
+        let mut command = if policy_cfg.profile.is_hd1910() {
             control::hd1910_trial_command(command)
         } else {
             command
@@ -3309,6 +3333,142 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        let mut recovery_policy = false;
+        let mut tracking_limits = &walk_limits;
+        let mut recovery_handoff = false;
+        if trial {
+            use ground_recovery::Step;
+            let mut recovery = state.recovery.lock().unwrap();
+            if recovery.active() {
+                if recovery.id() != recovery_request_id {
+                    recovery_request_id = recovery.id();
+                    recovery_feedback = None;
+                    recovery_was_policy = false;
+                    trial_homed = false;
+                    trial_home_samples = 0;
+                    trial_fault = None;
+                    if bringup == Bringup::Ready
+                        && !was_driving
+                        && safety.execution_status().is_some_and(|driver| driver.armed)
+                    {
+                        recovery.entry_hold = last_issued;
+                    }
+                    hold = recovery
+                        .entry_hold
+                        .unwrap_or_else(|| coast.known_positions(hold));
+                    intents.stop();
+                    intents.clear_driver_pose();
+                    if let Some(c) = controller.as_mut() {
+                        c.reset_for_home();
+                    }
+                }
+                if maintenance_at_tick_start
+                    || powered_off
+                    || shutdown_sit.is_some()
+                    || mode_change.is_some()
+                    || pending_swap.is_some()
+                    || matches!(bringup, Bringup::Homing { .. })
+                    || in_limp_fall
+                    || policy_cfg.mode != Mode::Walk
+                {
+                    recovery.fail("ground recovery interrupted by a control or power transition");
+                }
+            }
+            let fresh_imu = safety.imu_ready() && safety.imu_stale().run == 0;
+            if recovery.active()
+                && fresh_imu
+                && let Some(sample) = fresh
+            {
+                recovery_feedback = Some((tick_start, sample));
+            }
+            let can_walk = controller.is_some()
+                && policy_cfg.profile.is_hd1910()
+                && policy_cfg.mode == Mode::Walk
+                && period == Duration::from_millis(20);
+            let config = &params.safety.ground_recovery;
+            let step = recovery.step(
+                tick_start,
+                fresh.as_ref().filter(|_| fresh_imu),
+                can_walk,
+                config,
+            );
+            if matches!(step, Step::Policy | Step::Hold(_)) && bringup == Bringup::Limp {
+                drop(recovery);
+                state
+                    .protocol_restart_relaxed
+                    .store(false, Ordering::Release);
+                let armed = if safety.execution_status().is_some_and(|d| d.armed) {
+                    Ok(())
+                } else {
+                    safety.set_torque(true)
+                };
+                recovery = state.recovery.lock().unwrap();
+                match armed {
+                    Ok(()) => bringup = Bringup::Ready,
+                    Err(e) => {
+                        recovery.fail_request(
+                            recovery_request_id,
+                            &format!("ground recovery could not arm the joints: {e}"),
+                        );
+                        intents.request_relax();
+                    }
+                }
+            }
+            if recovery.active() && recovery.id() == recovery_request_id {
+                trial_homed = !config.active_balance() && recovery.standing();
+                match step {
+                    Step::Hold(q) => hold = q,
+                    Step::Policy | Step::HandOff => {
+                        recovery_policy = true;
+                        tracking_limits = if recovery.recovering_from_ground() {
+                            &rising_limits
+                        } else {
+                            &recovery_limits
+                        };
+                        recovery_handoff = matches!(step, Step::HandOff);
+                        if recovery_handoff {
+                            twist_ema = [0.0; 3];
+                            head_ema = [0.0; 4];
+                            body_ema = [0.0; 3];
+                        }
+                        if !recovery_was_policy {
+                            hold = coast.known_positions(hold);
+                            trial_previous_target = hold;
+                            trial_activation =
+                                Some((tick_start, hold, recovery.activation_duration));
+                            controller
+                                .as_mut()
+                                .expect("recovery checked policy")
+                                .reset_from_hold(hold);
+                        }
+                        command = PolicyCommand::default();
+                    }
+                    _ => {}
+                }
+                snapshot.enabled = false;
+            } else if recovery_was_active || matches!(step, Step::Abort) {
+                let static_abort = matches!(step, Step::Abort)
+                    && !recovery_was_policy
+                    && !config.active_balance()
+                    && bringup == Bringup::Ready;
+                let keep = if static_abort {
+                    recovery.stopped_static_hold(
+                        tick_start,
+                        last_issued,
+                        recovery_feedback.as_ref(),
+                        fresh.as_ref(),
+                    )
+                } else {
+                    None
+                };
+                hold = keep.unwrap_or_else(|| coast.known_positions(hold));
+                trial_homed = false;
+                snapshot.enabled = false;
+                intents.set_enabled(false);
+            }
+            recovery_was_active = recovery.active();
+            recovery_was_policy = recovery_policy;
+        }
         state.homed.store(
             bringup == Bringup::Ready && (!trial || trial_homed),
             Ordering::Relaxed,
@@ -3337,7 +3497,7 @@ async fn control_loop<T: RobotIo>(
         // And only once the ramp is done, or the policy's first step would come from wherever the
         // robot was slumped. A fall does not stop the driving, as the prototype does not
         // stop it: the policy keeps going and the humans stay in charge.
-        let driving = snapshot.enabled
+        let driving = (snapshot.enabled || recovery_policy)
             && bringup == Bringup::Ready
             && controller.is_some()
             // The limp-fall sequence owns the robot for its duration: the whole point is
@@ -3349,9 +3509,13 @@ async fn control_loop<T: RobotIo>(
 
         if driving && !was_driving {
             let reset = reset_on_resume(stopped_driving_at, tick_start);
-            if trial && reset {
+            if trial && reset && !recovery_policy {
                 trial_previous_target = hold;
-                trial_activation = Some((tick_start, trial_previous_target));
+                trial_activation = Some((
+                    tick_start,
+                    trial_previous_target,
+                    trial_safety::POLICY_ACTIVATION_RAMP,
+                ));
             }
             // Starting fresh: a stale previous action in the observation, or a filter
             // anchored to where the robot was a minute ago, would both show up as a lurch.
@@ -3360,7 +3524,10 @@ async fn control_loop<T: RobotIo>(
             // fires again within a few ticks, and resetting then re-introduces exactly the
             // discontinuity the reset is for: a zeroed action the policy observes, and a
             // low-pass filter with no anchor.
-            if reset && let Some(controller) = controller.as_mut() {
+            if reset
+                && !recovery_policy
+                && let Some(controller) = controller.as_mut()
+            {
                 if trial {
                     controller.reset_from_hold(trial_previous_target);
                 } else {
@@ -3373,7 +3540,7 @@ async fn control_loop<T: RobotIo>(
         }
         if was_driving && !driving {
             stopped_driving_at = Some(tick_start);
-            if !snapshot.enabled {
+            if !snapshot.enabled && !recovery_was_active {
                 // Even a brief explicit disable ends the recurrent episode. The resume
                 // grace period below is for dropped sensor reads, not a user's stop.
                 if let Some(controller) = controller.as_mut() {
@@ -3390,7 +3557,7 @@ async fn control_loop<T: RobotIo>(
                 } else {
                     DEFAULT_POSITION
                 };
-            } else {
+            } else if !recovery_was_active {
                 // Any other stop — IMU cooling, a blind bus, the armed fall gate — freezes
                 // where the robot *is*, from the last sample that arrived. Captured once,
                 // not re-read each tick, or the hold target would sag under gravity.
@@ -3506,14 +3673,18 @@ async fn control_loop<T: RobotIo>(
                     Ok(step) => {
                         // Reject non-finite model proposals before startup easing can
                         // obscure their origin. No extra home-offset envelope is applied.
-                        let proposal_fault =
-                            trial_safety::target_violation(&step.targets, &step.targets);
+                        let proposal_fault = if recovery_policy && step.label != "walk" {
+                            Some("ground recovery requires the velstand walk slot".into())
+                        } else {
+                            trial_safety::target_violation(&step.targets, &step.targets)
+                        };
                         let targets = trial_activation
-                            .map(|(started, anchor)| {
+                            .map(|(started, anchor, duration)| {
                                 trial_safety::activation_ramp_targets(
                                     &step.targets,
                                     &anchor,
                                     tick_start.saturating_duration_since(started),
+                                    duration,
                                 )
                             })
                             .unwrap_or(step.targets);
@@ -3754,7 +3925,7 @@ async fn control_loop<T: RobotIo>(
         // The mouth is not part of any policy; the intent is the only thing that moves it.
         // Only while driving — a held or homing robot keeps whatever its hold pose says, so
         // a restart cannot snap a mouth.
-        if driving && theremin_state.is_none() && chorale_state.is_none() {
+        if driving && !recovery_policy && theremin_state.is_none() && chorale_state.is_none() {
             targets[duck_control::model::MOUTH_INDEX] =
                 duck_control::model::mouth_target(snapshot.mouth);
         }
@@ -3892,6 +4063,15 @@ async fn control_loop<T: RobotIo>(
             // Safety latches explicit torque-off, including Studio maintenance torque-off.
             // A handoff must not resume normal hold writes until an explicit torque enable.
             if !maintenance_was_active {
+                if recovery_was_active {
+                    let recovery = state.recovery.lock().unwrap();
+                    if !recovery.active() || recovery.id() != recovery_request_id {
+                        // A lease release / stop can land while inference is in flight.
+                        recovery_policy = false;
+                        hold = coast.known_positions(hold);
+                        targets = hold;
+                    }
+                }
                 if trial
                     && driving
                     && !trial_safety::targets_valid(&targets, &trial_previous_target)
@@ -3905,7 +4085,7 @@ async fn control_loop<T: RobotIo>(
                     targets = coast.known_positions(hold);
                 }
                 if walking
-                    && intents.enabled()
+                    && (intents.enabled() || recovery_policy)
                     && let Some(frame) = walk_frame.as_mut()
                 {
                     match walk_guard.prepare(
@@ -3914,11 +4094,12 @@ async fn control_loop<T: RobotIo>(
                         frame.feedback.as_ref(),
                         last_issued.as_ref(),
                         &targets,
-                        &walk_limits,
+                        tracking_limits,
                     ) {
                         Ok(step) => {
                             targets = step.targets;
                             frame.rate_limited_mask = step.rate_limited_mask;
+                            frame.recovery_paced_mask = step.recovery_paced_mask;
                         }
                         Err(fault) => {
                             // Leave the policy explicitly disabled. A fault is not a park
@@ -3936,6 +4117,37 @@ async fn control_loop<T: RobotIo>(
                     Ok(applied) => {
                         if trial {
                             if let Some(receipt) = applied.written {
+                                if recovery_was_active {
+                                    let mut recovery = state.recovery.lock().unwrap();
+                                    if recovery_handoff {
+                                        if !walking || !recovery_policy || trial_fault.is_some() {
+                                            recovery.fail_request(
+                                                recovery_request_id,
+                                                trial_fault.as_deref().unwrap_or(
+                                                    "walking policy interrupted during handoff",
+                                                ),
+                                            );
+                                        } else if recovery.complete_handoff(recovery_request_id) {
+                                            // Input stays gated through inference, guard checks and the servo write.
+                                            intents.stop();
+                                            intents.clear_driver_pose();
+                                            intents.set_enabled(true);
+                                            balance_drive =
+                                                params.safety.ground_recovery.active_balance();
+                                            recovery_was_active = false;
+                                            recovery_was_policy = false;
+                                        }
+                                    } else {
+                                        recovery.policy_issued(
+                                            recovery_request_id,
+                                            recovery_policy && walking && trial_fault.is_none(),
+                                            trial_activation.is_some_and(|(since, _, _)| {
+                                                tick_start.saturating_duration_since(since)
+                                                    >= trial_safety::POLICY_ACTIVATION_RAMP
+                                            }),
+                                        );
+                                    }
+                                }
                                 last_issued = Some(receipt.positions);
                                 trial_previous_target = receipt.positions;
                                 if let Some(frame) = walk_frame.as_mut() {
@@ -3948,6 +4160,12 @@ async fn control_loop<T: RobotIo>(
                                     }
                                 }
                             } else {
+                                if recovery_was_active && bringup == Bringup::Ready {
+                                    state.recovery.lock().unwrap().fail_request(
+                                        recovery_request_id,
+                                        "no confirmed servo write during ground recovery",
+                                    );
+                                }
                                 last_issued = None;
                                 walk_guard.interrupt_tracking();
                             }
@@ -3957,6 +4175,12 @@ async fn control_loop<T: RobotIo>(
                     // A failed transaction leaves the last goal in place. Retry next tick,
                     // rather than turning a transport hiccup into a latched policy fault.
                     Err(e) => {
+                        if recovery_was_active {
+                            state.recovery.lock().unwrap().fail_request(
+                                recovery_request_id,
+                                &format!("ground recovery write failed: {e}"),
+                            );
+                        }
                         walk_guard.interrupt_tracking();
                         if parking.take().is_some() {
                             intents.cancel_park();
@@ -3994,8 +4218,17 @@ async fn control_loop<T: RobotIo>(
         }
 
         if trial {
+            if recovery_was_active && let Some(reason) = trial_fault.as_deref() {
+                state
+                    .recovery
+                    .lock()
+                    .unwrap()
+                    .fail_request(recovery_request_id, reason);
+            }
             let stamp = state.battery_sample_us.load(Ordering::Relaxed);
             state.execution.store(Some(Arc::new(proto::ExecutionHealth {
+                ground_recovery: (policy_cfg.mode == Mode::Walk)
+                    .then(|| state.recovery.lock().unwrap().status()),
                 profile: if policy_cfg.profile == params::PolicyProfile::Hd1910SkillsV1 {
                     "hd1910-skills-v1".into()
                 } else {
@@ -4596,6 +4829,9 @@ async fn handle(
 /// client that sends `robot.move` with an `id` is not silently ignored — the spec permits
 /// either, and refusing one because of a framing choice would be a surprise.
 fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bool {
+    if recovery_motion_input(call) && state.recovery.lock().unwrap().blocks_drive() {
+        return false;
+    }
     // Notifications have no dispatch response path, so enforce lease arbitration here too.
     if state.servo_session_active.load(Ordering::Acquire)
         && matches!(
@@ -6092,6 +6328,11 @@ fn dispatch_servo_session(
                     }
                     match new_servo_session_id() {
                         Ok(session_id) => {
+                            state
+                                .recovery
+                                .lock()
+                                .unwrap()
+                                .fail("servo maintenance took ownership");
                             if let Some(owner) = driver_lease.owner.take() {
                                 driver_lease.revoked.insert(owner);
                             }
@@ -6223,6 +6464,7 @@ fn is_driver_control_call(call: &proto::Call) -> bool {
             | proto::Call::RobotLook(_)
             | proto::Call::RobotStop
             | proto::Call::RobotPark
+            | proto::Call::RobotStandUp
             | proto::Call::RobotEnable(_)
             | proto::Call::RobotInit
             | proto::Call::RobotDo(_)
@@ -6272,10 +6514,22 @@ fn driver_session_request(
                 "revoked driver connection cannot reacquire; open a new connection",
             ));
         }
+        if lease.owner.as_deref() != Some(peer) {
+            state
+                .recovery
+                .lock()
+                .unwrap()
+                .fail("driver session taken over");
+        }
         take_driver_session(&mut lease, peer, intents);
         Ok(proto::IntentResult::accepted())
     } else if lease.owner.as_deref() == Some(peer) {
         lease.owner = None;
+        state
+            .recovery
+            .lock()
+            .unwrap()
+            .fail("driver session released");
         lease.revoked.insert(peer.to_owned());
         intents.stop();
         if state.trial_profile {
@@ -6332,6 +6586,7 @@ fn servo_maintenance_blocks(call: &proto::Call) -> bool {
             | proto::Call::RobotLook(_)
             | proto::Call::RobotStop
             | proto::Call::RobotPark
+            | proto::Call::RobotStandUp
             | proto::Call::RobotSound(_)
             | proto::Call::RobotTheremin(_)
             | proto::Call::RobotChorale(_)
@@ -6344,6 +6599,18 @@ fn servo_maintenance_blocks(call: &proto::Call) -> bool {
             | proto::Call::RobotRelax
             | proto::Call::RobotRebootMotors(_)
             | proto::Call::RobotDo(_)
+    )
+}
+
+fn recovery_motion_input(call: &proto::Call) -> bool {
+    matches!(
+        call,
+        proto::Call::RobotMove(_)
+            | proto::Call::RobotHead(_)
+            | proto::Call::RobotPose(_)
+            | proto::Call::RobotMouth(_)
+            | proto::Call::RobotDo(_)
+            | proto::Call::RobotLook(_)
     )
 }
 
@@ -6419,7 +6686,7 @@ fn dispatch_with_peer(
 
     // Relax overrides the driver lease, but never the maintenance bus owner. Serialize the
     // check, revocation, and queued safety action with maintenance acquisition and driver claims.
-    let driver_guard = if matches!(call, proto::Call::RobotRelax) {
+    let mut driver_guard = if matches!(call, proto::Call::RobotRelax) {
         let mut guard = match state.driver_session.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -6454,6 +6721,93 @@ fn dispatch_with_peer(
     };
 
     let response = match call {
+        proto::Call::RobotSetMode(_)
+        | proto::Call::RobotLoadPolicy(_)
+        | proto::Call::RobotSetSkill(_)
+        | proto::Call::RobotReloadPolicies
+            if state.recovery.lock().unwrap().active() =>
+        {
+            proto::Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::BUSY,
+                    "stop the stand-up session before changing its movement policy",
+                ),
+            )
+        }
+        proto::Call::RobotStandUp => {
+            if !state.trial_profile || mode_of(state.mode.load(Ordering::Relaxed)) != Mode::Walk {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(
+                        proto::code::METHOD_NOT_FOUND,
+                        "robot.standUp requires the ordinary-foot HD1910 profile",
+                    ),
+                );
+            }
+            let Some((lease, peer)) = driver_guard.as_mut().zip(peer) else {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(
+                        proto::code::PERMISSION_DENIED,
+                        "stand-up requires an identified driver connection",
+                    ),
+                );
+            };
+            let mut recovery = state.recovery.lock().unwrap();
+            if !recovery.active()
+                && (intents.enabled()
+                    || intents.parking()
+                    || state.leg_mapping_pending.load(Ordering::Acquire))
+            {
+                return proto::Response::err(
+                    Some(id),
+                    proto::Error::new(
+                        proto::code::BUSY,
+                        "stop driving and complete pending hardware changes before standing up",
+                    ),
+                );
+            }
+            if !recovery.active() {
+                if lease.owner.is_none() {
+                    take_driver_session(lease, peer, intents);
+                }
+                state.homed.store(false, Ordering::Release);
+                intents.stop();
+                intents.clear_driver_pose();
+                let _ = intents.take_skills();
+                if let Err(reason) = recovery.begin(Instant::now()) {
+                    return proto::Response::err(
+                        Some(id),
+                        proto::Error::new(proto::code::INTERNAL_ERROR, reason),
+                    );
+                }
+                let last = state.last_servo_sample_us.load(Ordering::Acquire);
+                if last == 0
+                    || (state.started.elapsed().as_micros() as u64 + 1).saturating_sub(last)
+                        > 250_000
+                {
+                    recovery.fail("no fresh joint feedback; check the servo bus");
+                }
+            }
+            recovery.expire_stale_feedback(Instant::now());
+            proto::Response::ok(Some(id), &recovery.status())
+        }
+        proto::Call::RobotMouth(p)
+            if p.open == 0.0 && state.recovery.lock().unwrap().blocks_drive() =>
+        {
+            // Drive-session preamble. The operator's old jaw intent is already cleared.
+            proto::Response::ok(Some(id), &proto::IntentResult::accepted())
+        }
+        call if recovery_motion_input(call) && state.recovery.lock().unwrap().blocks_drive() => {
+            proto::Response::err(
+                Some(id),
+                proto::Error::new(
+                    proto::code::BUSY,
+                    "ground recovery owns movement; explicitly start walking after standing",
+                ),
+            )
+        }
         proto::Call::RobotMove(_)
         | proto::Call::RobotHead(_)
         | proto::Call::RobotPose(_)
@@ -6805,6 +7159,11 @@ fn dispatch_with_peer(
                     &proto::IntentResult::refused("guarded parking requires an HD1910 profile"),
                 );
             }
+            state
+                .recovery
+                .lock()
+                .unwrap()
+                .fail("ground recovery stopped by parking");
             intents.stop();
             if intents.request_park() {
                 state.homed.store(false, Ordering::Release);
@@ -6820,6 +7179,28 @@ fn dispatch_with_peer(
             // in the client, because a client-side belief drifts (relax, shutdown, either
             // side restarting) and a stale one turns Start into a no-op every other press.
             let on = if p.toggle { !intents.enabled() } else { p.on };
+            if p.stand_request_id.is_some() && (!p.on || p.toggle) {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused(
+                        "stand_request_id requires an explicit walking start",
+                    ),
+                );
+            }
+            let mut recovery = state.recovery.lock().unwrap();
+            if !on {
+                recovery.fail("ground recovery disabled by operator");
+            } else if recovery.blocks_drive() || p.stand_request_id.is_some() {
+                let result = if recovery.request_drive(p.stand_request_id) {
+                    proto::IntentResult::accepted()
+                } else {
+                    proto::IntentResult::refused(
+                        "stand-up request is not ready to hand over to driving",
+                    )
+                };
+                return proto::Response::ok(Some(id), &result);
+            }
+            drop(recovery);
             if state.trial_profile
                 && on
                 && (!state.homed.load(Ordering::Relaxed)
@@ -6870,6 +7251,14 @@ fn dispatch_with_peer(
         // Both only *ask*. The control loop owns the only `RobotIo` handle, so nothing here touches
         // the bus — which is also why `robotd init` needs the daemon stopped and these do not.
         proto::Call::RobotInit => {
+            let mut recovery = state.recovery.lock().unwrap();
+            if recovery.active() {
+                return proto::Response::ok(
+                    Some(id),
+                    &proto::IntentResult::refused("ground recovery in progress"),
+                );
+            }
+            recovery.clear();
             // Never refused for gravity: init works whatever the robot is lying on, which
             // is the prototype's behaviour and what a bench actually needs.
             let result = {
@@ -6882,18 +7271,35 @@ fn dispatch_with_peer(
         // Never refused. Going limp is always safe *for the robot* — it is the people around it who
         // need to know, which is why `robotctl` asks for `--yes` and BLE cannot reach this at all.
         proto::Call::RobotRelax => {
+            state
+                .recovery
+                .lock()
+                .unwrap()
+                .fail("ground recovery cancelled by torque release");
             intents.request_relax();
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
         // Never refused: a robot with a tripped servo is exactly the one that needs it.
         proto::Call::RobotRebootMotors(p) => {
+            state
+                .recovery
+                .lock()
+                .unwrap()
+                .fail("motors were asked to reboot");
             intents.request_reboot_motors(p.ids.clone());
             proto::Response::ok(Some(id), &proto::IntentResult::accepted())
         }
 
         proto::Call::RobotHealth => {
             let mut health = state.health();
+            if let Some(execution) = health.execution.as_mut()
+                && execution.ground_recovery.is_some()
+            {
+                let mut recovery = state.recovery.lock().unwrap();
+                recovery.expire_stale_feedback(Instant::now());
+                execution.ground_recovery = Some(recovery.status());
+            }
             // A driver can poll between RPC acknowledgement and the next control tick.
             // Do not let yesterday's holding snapshot release today's parking lease.
             if intents.parking()
@@ -7579,7 +7985,11 @@ mod tests {
             [0.01, 0.02, 0.03],
             "parking must not implicitly clear a separately-owned body mode"
         );
-        assert_eq!(intents.snapshot().mouth, 1.0, "zero twist preserves a held trigger");
+        assert_eq!(
+            intents.snapshot().mouth,
+            1.0,
+            "zero twist preserves a held trigger"
+        );
 
         let relax = dispatch_with_peer(
             &state,
@@ -8205,6 +8615,7 @@ mod tests {
             &proto::Call::RobotEnable(proto::EnableParams {
                 on: true,
                 toggle: false,
+                stand_request_id: None,
             }),
         )
         .result_as()
@@ -8232,7 +8643,11 @@ mod tests {
                 &state,
                 &intents,
                 proto::Id::Number(1),
-                &proto::Call::RobotEnable(proto::EnableParams { on, toggle: false }),
+                &proto::Call::RobotEnable(proto::EnableParams {
+                    on,
+                    toggle: false,
+                    stand_request_id: None,
+                }),
             )
             .result_as()
             .unwrap()
@@ -10990,6 +11405,108 @@ mod tests {
     #[tokio::test]
     async fn trial_restart_and_init_never_enable_the_policy() {
         check_hd1910_init(params::PolicyProfile::Hd1910WalkV2).await;
+    }
+
+    #[tokio::test]
+    async fn ground_recovery_rpc_holds_without_a_policy_and_owner_eof_revokes_standing() {
+        let mut params = fake_params();
+        params.policy.enabled = false;
+        params.policy.profile = params::PolicyProfile::Hd1910WalkV2;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let io = FakeIo::at(DEFAULT_POSITION);
+        let task = tokio::spawn(control_loop(
+            io,
+            state.clone(),
+            intents.clone(),
+            params,
+            PathBuf::from("/nonexistent/robotd.toml"),
+            Duration::from_millis(20),
+            noop_poweroff(),
+        ));
+        let response = |peer: &str, call: proto::Call| {
+            dispatch_with_peer(&state, &intents, proto::Id::Number(1), &call, Some(peer))
+        };
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            while state.ticks.load(Ordering::Relaxed) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let status: proto::GroundRecoveryStatus = response("owner", proto::Call::RobotStandUp)
+                .result_as()
+                .unwrap();
+            assert_eq!(status.phase, "assessing");
+            for (on, toggle) in [(false, false), (true, true), (false, true)] {
+                let refused: proto::IntentResult = response(
+                    "owner",
+                    proto::Call::RobotEnable(proto::EnableParams {
+                        on,
+                        toggle,
+                        stand_request_id: Some(status.request_id),
+                    }),
+                )
+                .result_as()
+                .unwrap();
+                assert!(!refused.accepted);
+                assert_eq!(state.recovery.lock().unwrap().status().phase, "assessing");
+            }
+            assert!(response("other", proto::Call::RobotStandUp).error.is_some());
+            assert!(
+                response(
+                    "owner",
+                    proto::Call::RobotMove(proto::MoveParams {
+                        vx: 0.2,
+                        vy: 0.0,
+                        vyaw: 0.0
+                    })
+                )
+                .error
+                .is_some()
+            );
+            assert!(!apply_notification_with_peer(
+                &state,
+                &intents,
+                "owner",
+                &proto::Call::RobotMove(proto::MoveParams {
+                    vx: 0.2,
+                    vy: 0.,
+                    vyaw: 0.
+                })
+            ));
+            loop {
+                let health = state.health().execution.unwrap();
+                let r = health.ground_recovery.unwrap();
+                assert!(!health.policy_enabled);
+                assert!(r.phase != "failed", "{:?}", r.reason);
+                if r.phase == "standing" {
+                    assert!(!r.walk_ready);
+                    assert!(r.reason.unwrap().contains("walking policy"));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let repeated: proto::GroundRecoveryStatus =
+                response("owner", proto::Call::RobotStandUp)
+                    .result_as()
+                    .unwrap();
+            assert_eq!(repeated.request_id, status.request_id);
+            drop(ServoConnectionGuard {
+                state: state.clone(),
+                intents: intents.clone(),
+                peer: "owner".into(),
+            });
+            assert_eq!(state.recovery.lock().unwrap().status().phase, "failed");
+            assert_eq!(intents.snapshot().command.twist, [0.; 3]);
+            assert!(!intents.enabled());
+        })
+        .await;
+        state.shutdown.store(true, Ordering::Relaxed);
+        task.await.unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]

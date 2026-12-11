@@ -12,6 +12,8 @@ pub struct WalkLimits {
     pub max_velocity_rad_s: [Option<f64>; NUM_JOINTS],
     pub max_tracking_error_rad: [Option<f64>; NUM_JOINTS],
     pub tracking_duration: Duration,
+    /// Set only for legs using the default lying-recovery tracking threshold.
+    pub ground_catch_up_mask: u16,
 }
 
 impl WalkLimits {
@@ -62,23 +64,63 @@ pub enum WalkViolation {
 pub struct WalkStep {
     pub targets: Joints,
     pub rate_limited_mask: u16,
+    pub recovery_paced_mask: u16,
 }
 
-#[derive(Default)]
 pub struct WalkGuard {
     last_sample_ns: Option<u64>,
     tracking_since_ns: [Option<u64>; NUM_JOINTS],
+    catch_up_history: VecDeque<TrackingSample>,
+    catch_up_since_ns: [Option<u64>; NUM_JOINTS],
+    recovery_paced_mask: u16,
+}
+
+struct TrackingSample {
+    ns: u64,
+    feedback: Joints,
+    issued: Joints,
+}
+
+// At 50 Hz, eight samples cover the 100 ms window including scheduling jitter.
+const HISTORY_SAMPLES: usize = 8;
+const PROGRESS_WINDOW_NS: u64 = 100_000_000;
+const PROGRESS_RAD: f64 = 2f64.to_radians();
+
+impl Default for WalkGuard {
+    fn default() -> Self {
+        Self {
+            last_sample_ns: None,
+            tracking_since_ns: [None; NUM_JOINTS],
+            catch_up_history: VecDeque::with_capacity(HISTORY_SAMPLES),
+            catch_up_since_ns: [None; NUM_JOINTS],
+            recovery_paced_mask: 0,
+        }
+    }
+}
+
+impl TrackingSample {
+    fn progressing(&self, joint: usize, since: u64, actual: f64, error: f64) -> bool {
+        let old_error = self.issued[joint] - self.feedback[joint];
+        self.ns >= since
+            && old_error.signum() == error.signum()
+            && old_error.abs() - error.abs() >= PROGRESS_RAD
+            && (actual - self.feedback[joint]) * error.signum() >= PROGRESS_RAD
+    }
 }
 
 impl WalkGuard {
     /// Call when leaving walk, releasing torque, or entering maintenance.
     pub fn reset(&mut self) {
-        *self = Self::default();
+        self.last_sample_ns = None;
+        self.interrupt_tracking();
     }
 
     /// A failed write or a missing measurement breaks a consecutive series.
     pub fn interrupt_tracking(&mut self) {
         self.tracking_since_ns.fill(None);
+        self.catch_up_history.clear();
+        self.catch_up_since_ns.fill(None);
+        self.recovery_paced_mask = 0;
     }
 
     /// Compare fresh feedback with the last successful, encoded write. This
@@ -111,6 +153,7 @@ impl WalkGuard {
             return Ok(WalkStep {
                 targets: *previous_issued.ok_or(WalkViolation::NoFreshAnchor)?,
                 rate_limited_mask: 0,
+                recovery_paced_mask: 0,
             });
         };
         let elapsed = self
@@ -131,34 +174,101 @@ impl WalkGuard {
         let mut step = WalkStep {
             targets: *requested,
             rate_limited_mask: 0,
+            recovery_paced_mask: 0,
         };
+        if limits.ground_catch_up_mask == 0 {
+            self.catch_up_history.clear();
+            self.catch_up_since_ns.fill(None);
+            self.recovery_paced_mask = 0;
+        }
+        let window = self
+            .catch_up_history
+            .iter()
+            .rposition(|s| now_ns - s.ns >= PROGRESS_WINDOW_NS);
         for i in 0..NUM_JOINTS {
             if let (Some(tolerance), Some(previous), Some(_)) =
                 (limits.max_tracking_error_rad[i], previous_issued, elapsed)
             {
                 let error = previous[i] - feedback[i];
+                let allow_catch_up = limits.ground_catch_up_mask & (1 << i) != 0;
                 if error.abs() > tolerance {
                     let start = *self.tracking_since_ns[i].get_or_insert(now_ns);
+                    let start = self.catch_up_since_ns[i].unwrap_or(start);
                     let duration = Duration::from_nanos(now_ns - start);
+                    if allow_catch_up
+                        && duration + Duration::from_nanos(PROGRESS_WINDOW_NS)
+                            >= limits.tracking_duration
+                    {
+                        self.recovery_paced_mask |= 1 << i;
+                    }
                     if duration >= limits.tracking_duration {
-                        return Err(WalkViolation::Tracking {
-                            joint: i,
-                            error_rad: error,
-                            elapsed_ms: duration.as_millis() as u64,
-                        });
+                        let progressing = allow_catch_up
+                            && duration < limits.tracking_duration.saturating_mul(2)
+                            && window.is_some_and(|k| {
+                                self.catch_up_history[k].progressing(i, start, feedback[i], error)
+                            });
+                        if !progressing {
+                            return Err(WalkViolation::Tracking {
+                                joint: i,
+                                error_rad: error,
+                                elapsed_ms: duration.as_millis() as u64,
+                            });
+                        }
+                        self.catch_up_since_ns[i] = Some(start);
                     }
                 } else {
                     self.tracking_since_ns[i] = None;
+                    // A shallow dip breaks a strict streak, but cannot renew a grace period.
+                    if self.catch_up_since_ns[i].is_some()
+                        && (tolerance - error.abs() >= PROGRESS_RAD
+                            || window.is_some_and(|k| {
+                                self.catch_up_history
+                                    .iter()
+                                    .skip(k)
+                                    .all(|s| (s.issued[i] - s.feedback[i]).abs() <= tolerance)
+                            }))
+                    {
+                        self.catch_up_since_ns[i] = None;
+                    }
+                }
+                if self.recovery_paced_mask & (1 << i) != 0 {
+                    // Hold an already lagging goal when the policy asks for more travel
+                    // in the same direction. On resumption leave a small lead above
+                    // tolerance so a stationary servo still trips the tracking timer.
+                    let advance = requested[i] - previous[i];
+                    let room = if error.abs() > tolerance {
+                        0.0
+                    } else {
+                        tolerance + PROGRESS_RAD - error.abs()
+                    };
+                    if advance * error >= 0.0 && advance.abs() > room {
+                        step.targets[i] = previous[i] + advance.signum() * room;
+                        step.recovery_paced_mask |= 1 << i;
+                    } else {
+                        self.recovery_paced_mask &= !(1 << i);
+                    }
                 }
             }
             if let Some(rate) = limits.max_velocity_rad_s[i] {
                 let travel = rate * dt;
-                let bounded = requested[i].clamp(anchor[i] - travel, anchor[i] + travel);
-                if bounded != requested[i] {
+                let bounded = step.targets[i].clamp(anchor[i] - travel, anchor[i] + travel);
+                if bounded != step.targets[i] {
                     step.rate_limited_mask |= 1 << i;
                     step.targets[i] = bounded;
                 }
             }
+        }
+        if limits.ground_catch_up_mask != 0
+            && let Some(issued) = previous_issued
+        {
+            if self.catch_up_history.len() == HISTORY_SAMPLES {
+                self.catch_up_history.pop_front();
+            }
+            self.catch_up_history.push_back(TrackingSample {
+                ns: now_ns,
+                feedback: *feedback,
+                issued: *issued,
+            });
         }
         Ok(step)
     }
@@ -177,6 +287,7 @@ pub struct WalkFrame {
     pub previous_issued: Option<Joints>,
     pub issued: Option<Joints>,
     pub rate_limited_mask: u16,
+    pub recovery_paced_mask: u16,
     pub range_limited_mask: u16,
     pub clamps_total: Option<u64>,
     pub violation: Option<WalkViolation>,
@@ -230,6 +341,209 @@ mod tests {
         let mut q = [0.0; NUM_JOINTS];
         q[i] = value;
         q
+    }
+
+    #[test]
+    fn left_side_replay_allows_the_moving_hip_but_stops_the_same_commands_with_a_stuck_hip() {
+        const HIP: usize = 2; // STS ID 22
+        let trace = include_str!("../tests/fixtures/left-side-recovery-tracking.csv");
+        let mut rows = trace.lines();
+        let mut header = rows.next().unwrap().split(',');
+        assert_eq!(header.next(), Some("elapsed_ns"));
+        for field in ["feedback", "previous_issued"] {
+            for joint in JOINT_NAMES {
+                assert_eq!(header.next().unwrap(), format!("{field}_{joint}"));
+            }
+        }
+        let rising = crate::ground_recovery::limits(&WalkLimits::default(), true);
+        let strict = crate::ground_recovery::limits(&WalkLimits::default(), false);
+        let mut moving = WalkGuard::default();
+        let mut original = WalkGuard::default();
+        let mut jammed = WalkGuard::default();
+        let mut frozen_hip = None;
+        assert_eq!(rows.clone().count(), 73);
+        for (frame, row) in rows.enumerate() {
+            let mut fields = row.split(',');
+            let ns = fields.next().unwrap().parse::<u64>().unwrap();
+            let mut angles = || -> Joints {
+                std::array::from_fn(|_| {
+                    fields.next().unwrap().parse::<f64>().unwrap() * std::f64::consts::TAU / 4096.0
+                })
+            };
+            let q = angles();
+            let issued = angles();
+            assert!(fields.next().is_none());
+            let mut stuck = q;
+            if frame >= 57 {
+                stuck[HIP] = *frozen_hip.get_or_insert(q[HIP]);
+            }
+            moving
+                .prepare(ns, PERIOD, Some(&q), Some(&issued), &issued, &rising)
+                .unwrap();
+            let baseline = original.prepare(ns, PERIOD, Some(&q), Some(&issued), &issued, &strict);
+            let frozen = jammed.prepare(ns, PERIOD, Some(&stuck), Some(&issued), &issued, &rising);
+            for result in [baseline, frozen] {
+                if frame == 72 {
+                    assert!(matches!(
+                        result,
+                        Err(WalkViolation::Tracking {
+                            joint: HIP,
+                            elapsed_ms: 300,
+                            ..
+                        })
+                    ));
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    fn first_recovery_fault(
+        sample: impl Fn(usize) -> (f64, f64),
+        strict_from: Option<usize>,
+    ) -> (usize, u64) {
+        let rising = crate::ground_recovery::limits(&WalkLimits::default(), true);
+        let strict = crate::ground_recovery::limits(&WalkLimits::default(), false);
+        let mut guard = WalkGuard::default();
+        for tick in 0..45 {
+            let (position, error) = sample(tick);
+            let q = joints(KNEE, position);
+            let issued = joints(KNEE, position + error);
+            let limits = if strict_from.is_some_and(|at| tick >= at) {
+                &strict
+            } else {
+                &rising
+            };
+            if let Err(e) = guard.prepare(
+                tick as u64 * 20 * MS,
+                PERIOD,
+                Some(&q),
+                Some(&issued),
+                &issued,
+                limits,
+            ) {
+                let WalkViolation::Tracking {
+                    joint: KNEE,
+                    elapsed_ms,
+                    ..
+                } = e
+                else {
+                    panic!("{e}")
+                };
+                return (tick, elapsed_ms);
+            }
+        }
+        panic!("no tracking fault");
+    }
+
+    #[test]
+    fn moving_hip_replay_paces_the_next_write_and_still_detects_a_jam() {
+        const HIP: usize = 2;
+        const TICK: f64 = std::f64::consts::TAU / 4096.0;
+        let limits = crate::ground_recovery::limits(&WalkLimits::default(), true);
+        let trace = include_str!("../tests/fixtures/left-hip-moving-target.csv");
+        // Compare the former real receipts and a replay feeding the newly encoded
+        // writes back to the guard. Sensor positions remain the measured trace.
+        for sign in [1.0, -1.0] {
+            let mut recorded = WalkGuard::default();
+            let mut paced = WalkGuard::default();
+            let mut jammed = WalkGuard::default();
+            let (mut receipt, mut jammed_receipt) = (None, None);
+            let mut paced_frames = 0;
+            let mut frozen = None;
+            for (i, row) in trace.lines().skip(1).enumerate() {
+                let mut fields = row.split(',');
+                let ns = fields.next().unwrap().parse().unwrap();
+                let q = joints(
+                    HIP,
+                    sign * TICK * fields.next().unwrap().parse::<f64>().unwrap(),
+                );
+                let old = fields
+                    .next()
+                    .unwrap()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| joints(HIP, sign * TICK * v));
+                let want = joints(HIP, sign * fields.next().unwrap().parse::<f64>().unwrap());
+                let baseline = recorded.prepare(ns, PERIOD, Some(&q), old.as_ref(), &want, &limits);
+                let step = paced
+                    .prepare(ns, PERIOD, Some(&q), receipt.as_ref(), &want, &limits)
+                    .unwrap();
+                paced_frames += usize::from(step.recovery_paced_mask != 0);
+                let encode =
+                    |step: WalkStep| joints(HIP, (step.targets[HIP] / TICK).round() * TICK);
+                receipt = Some(encode(step));
+                let stuck = if i >= 35 { *frozen.get_or_insert(q) } else { q };
+                let stall = jammed.prepare(
+                    ns,
+                    PERIOD,
+                    Some(&stuck),
+                    jammed_receipt.as_ref(),
+                    &want,
+                    &limits,
+                );
+                if i == 51 {
+                    for result in [baseline, stall] {
+                        assert!(matches!(
+                            result,
+                            Err(WalkViolation::Tracking {
+                                joint: HIP,
+                                elapsed_ms: 319,
+                                ..
+                            })
+                        ));
+                    }
+                } else {
+                    baseline.unwrap();
+                    jammed_receipt = Some(encode(stall.unwrap()));
+                }
+            }
+            assert!(paced_frames > 0);
+        }
+    }
+
+    #[test]
+    fn recovery_requires_both_directed_travel_and_closing_error() {
+        let closing = |i: usize| 1.2 - 0.01 * i as f64;
+        assert_eq!(first_recovery_fault(|i| (0., closing(i)), None), (16, 300));
+        assert_eq!(
+            first_recovery_fault(|i| (-0.02 * i as f64, closing(i)), None),
+            (16, 300)
+        );
+        assert_eq!(
+            first_recovery_fault(|i| (0.02 * i as f64, 0.5 + 0.01 * i as f64), None),
+            (16, 300)
+        );
+        // A jam developing mid-grace is caught as soon as the recent window loses progress.
+        assert_eq!(
+            first_recovery_fault(|i| (0.02 * i.min(16) as f64, closing(i)), None),
+            (20, 380)
+        );
+    }
+
+    #[test]
+    fn grace_expires_even_with_progress_and_ends_on_confirmation() {
+        let progressing = |i: usize| (0.02 * i as f64, 1.2 - 0.01 * i as f64);
+        assert_eq!(first_recovery_fault(progressing, None), (31, 600));
+        assert_eq!(first_recovery_fault(progressing, Some(17)), (17, 320));
+        // Briefly crossing the tolerance cannot buy another 300 ms.
+        let shallow_dip = |i| {
+            if i == 17 {
+                (0.34, 0.34)
+            } else {
+                progressing(i)
+            }
+        };
+        assert_eq!(first_recovery_fault(shallow_dip, None), (22, 420));
+        assert_eq!(first_recovery_fault(shallow_dip, Some(18)), (33, 300));
+        // Settling just inside tolerance for 100 ms earns a fresh tracking interval.
+        let settled = |i| match i {
+            17..=23 => (0.34, 0.34),
+            24.. => (0.34, 0.5),
+            _ => progressing(i),
+        };
+        assert_eq!(first_recovery_fault(settled, None), (39, 300));
     }
 
     // 05:56:33 of the Orange Pi walk trace. Synthetic thresholds below exercise

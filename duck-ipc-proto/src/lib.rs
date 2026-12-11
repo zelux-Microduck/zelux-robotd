@@ -372,7 +372,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 // v46: explicitly confirmed, revision-checked servo protocol restart.
 /// v47: read-only maintenance profile and per-servo center previews from the bus owner.
 /// v48: driver-owned guarded HD1910 parking and read-only walk diagnostics.
-pub const API_VERSION: u32 = 48;
+/// v49: driver-owned HD1910 stand-up and a request-bound handoff to walking.
+pub const API_VERSION: u32 = 49;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -584,6 +585,8 @@ pub mod method {
     /// robot with no walking network at all, and it is what a bench robot needs before anything
     /// else can be tested.
     pub const ROBOT_INIT: &str = "robot.init";
+    /// Assess HD1910 posture and request standing standby. Returns a [super::GroundRecoveryStatus].
+    pub const ROBOT_STAND_UP: &str = "robot.standUp";
 
     /// Cut power to the joints. **The robot will collapse** if nothing is holding it.
     ///
@@ -971,6 +974,8 @@ pub enum Call {
     RobotEnable(EnableParams),
     /// Power the joints and ramp to the home pose. No policy needed.
     RobotInit,
+    /// Start or observe the current ground recovery request without enabling driving.
+    RobotStandUp,
     /// Cut power to the joints. The robot collapses if nothing holds it.
     RobotRelax,
     /// Reboot servos (all of them, or the ids named), then limp. See [`method::ROBOT_REBOOT_MOTORS`].
@@ -1163,6 +1168,7 @@ impl Call {
             Call::RobotPark => method::ROBOT_PARK,
             Call::RobotEnable(_) => method::ROBOT_ENABLE,
             Call::RobotInit => method::ROBOT_INIT,
+            Call::RobotStandUp => method::ROBOT_STAND_UP,
             Call::RobotRelax => method::ROBOT_RELAX,
             Call::RobotRebootMotors(_) => method::ROBOT_REBOOT_MOTORS,
             Call::RobotDo(_) => method::ROBOT_DO,
@@ -1362,6 +1368,7 @@ impl Call {
             | Call::RobotPark
             | Call::RobotEnable(_)
             | Call::RobotInit
+            | Call::RobotStandUp
             | Call::RobotRelax
             | Call::RobotRebootMotors(_)
             | Call::RobotDo(_)
@@ -1516,6 +1523,7 @@ impl Call {
             | Call::RobotStop
             | Call::RobotPark
             | Call::RobotInit
+            | Call::RobotStandUp
             | Call::RobotRelax
             | Call::RobotShutdown
             | Call::RobotPolicies
@@ -1584,6 +1592,7 @@ impl Call {
             method::ROBOT_PARK => Call::RobotPark,
             method::ROBOT_ENABLE => Call::RobotEnable(decode(params)?),
             method::ROBOT_INIT => Call::RobotInit,
+            method::ROBOT_STAND_UP => Call::RobotStandUp,
             method::ROBOT_RELAX => Call::RobotRelax,
             method::ROBOT_REBOOT_MOTORS => Call::RobotRebootMotors(decode(params)?),
             method::ROBOT_DO => Call::RobotDo(decode(params)?),
@@ -1758,8 +1767,10 @@ pub mod test_support {
             Call::RobotEnable(EnableParams {
                 on: true,
                 toggle: false,
+                stand_request_id: None,
             }),
             Call::RobotInit,
+            Call::RobotStandUp,
             Call::RobotRelax,
             Call::RobotRebootMotors(RebootMotorsParams { ids: vec![3, 11] }),
             Call::RobotDo(DoParams {
@@ -2805,6 +2816,9 @@ pub struct EnableParams {
     /// ended in.
     #[serde(default)]
     pub toggle: bool,
+    /// Only start walking from the matching standing request, rechecked by the control loop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_request_id: Option<u64>,
 }
 
 /// What an apply should move to.
@@ -3538,7 +3552,20 @@ pub struct DriverExecutionStatus {
     pub required_torque_limit: u16,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundRecoveryStatus {
+    pub request_id: u64,
+    pub phase: String,
+    pub posture: Option<String>,
+    pub reason: Option<String>,
+    pub walk_ready: bool,
+    /// Recovery or standby is using the zero-command policy on this tick.
+    #[serde(default)]
+    pub policy_active: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_recovery: Option<GroundRecoveryStatus>,
     pub profile: String,
     pub policy_enabled: bool,
     pub state: String,
@@ -5573,8 +5600,29 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            75,
+            76,
             "a Call variant was added or removed — update every_call() and this count"
+        );
+    }
+
+    #[test]
+    fn a_guarded_walk_handoff_carries_only_the_requested_stand_id() {
+        let legacy: EnableParams = serde_json::from_value(serde_json::json!({"on": true})).unwrap();
+        assert_eq!(legacy.stand_request_id, None);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("stand_request_id")
+                .is_none()
+        );
+        let guarded = EnableParams {
+            stand_request_id: Some(7),
+            ..legacy
+        };
+        let call = Call::RobotEnable(guarded);
+        assert_eq!(
+            Call::parse(call.method(), Some(&call.params())).unwrap(),
+            call
         );
     }
 

@@ -1687,6 +1687,8 @@ impl PolicyParams {
 pub struct SafetyParams {
     /// Ordinary HD1910 walking, independent of skills, HOME and maintenance.
     pub hd1910_walk: WalkProtection,
+    /// HD1910 ground starts accepted for this physical build and its pinned walk model.
+    pub ground_recovery: GroundRecoveryParams,
     /// Projected-gravity z above which the robot counts as going down. Upright is about
     /// -1.0; on its side is near 0.
     pub fall_gravity_z: f64,
@@ -1772,6 +1774,117 @@ impl Default for PolicyParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundPosture {
+    Prone,
+    Supine,
+    LeftSide,
+    RightSide,
+}
+
+impl GroundPosture {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Prone => "prone",
+            Self::Supine => "supine",
+            Self::LeftSide => "left_side",
+            Self::RightSide => "right_side",
+        }
+    }
+
+    pub fn alignment(self, [x, y, _]: [f64; 3]) -> f64 {
+        match self {
+            Self::Prone => x,
+            Self::Supine => -x,
+            Self::LeftSide => y,
+            Self::RightSide => -y,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GroundRecoveryParams {
+    pub verified_postures: std::collections::BTreeSet<GroundPosture>,
+    /// Body-frame gravity measured with this robot resting on the named face.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub measured_starts: std::collections::BTreeMap<GroundPosture, MeasuredGroundStart>,
+    pub standby: GroundStandby,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredGroundStart {
+    pub gravity: [f64; 3],
+    pub activation_ms: Option<u64>,
+    /// Qualify this face only near its measured start, including inside the nominal cone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_match: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundStandby {
+    #[default]
+    JointHold,
+    ActiveBalance,
+}
+
+impl GroundRecoveryParams {
+    fn validate(&self) -> Result<(), String> {
+        for (&face, start) in &self.measured_starts {
+            let g = start.gravity;
+            if start
+                .activation_ms
+                .is_some_and(|ms| !(1000..=2000).contains(&ms))
+            {
+                return Err(format!(
+                    "measured_starts.{}.activation_ms must be between 1000 and 2000",
+                    face.name()
+                ));
+            }
+            let norm = g[0].hypot(g[1]).hypot(g[2]);
+            if !(0.9..=1.1).contains(&norm)
+                || face.alignment(g) / norm <= std::f64::consts::FRAC_1_SQRT_2
+            {
+                return Err(format!(
+                    "measured_starts.{}.gravity must be near unit length and within 45 degrees of its named face",
+                    face.name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn measured_start(&self, gravity: [f64; 3]) -> Option<GroundPosture> {
+        let norm = gravity[0].hypot(gravity[1]).hypot(gravity[2]);
+        self.measured_starts.iter().find_map(|(&face, start)| {
+            let reference = start.gravity;
+            let dot = gravity
+                .iter()
+                .zip(reference)
+                .map(|(v, r)| v * r)
+                .sum::<f64>();
+            let ref_norm = reference[0].hypot(reference[1]).hypot(reference[2]);
+            (self.verified_postures.contains(&face)
+                && face.alignment(gravity) > norm * std::f64::consts::FRAC_1_SQRT_2
+                && dot >= norm * ref_norm * 5f64.to_radians().cos())
+            .then_some(face)
+        })
+    }
+
+    pub fn active_balance(&self) -> bool {
+        self.standby == GroundStandby::ActiveBalance
+    }
+
+    pub fn supports(&self, posture: &str) -> bool {
+        self.verified_postures
+            .iter()
+            .any(|face| face.name() == posture)
+    }
+}
+
 /// Limits are keyed by logical joint name, independent of the physical bus ID.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1818,6 +1931,7 @@ impl Default for SafetyParams {
     fn default() -> Self {
         Self {
             hd1910_walk: WalkProtection::default(),
+            ground_recovery: GroundRecoveryParams::default(),
             fall_gravity_z: -0.5,
             fall_debounce_ms: 200,
             deadman_ms: 500,
@@ -2113,6 +2227,8 @@ pub enum ParamsError {
     PolicyProfile { path: String, reason: String },
     #[error("{path}: invalid HD1910 walk protection: {reason}")]
     WalkProtection { path: String, reason: String },
+    #[error("{path}: invalid ground recovery settings: {reason}")]
+    GroundRecovery { path: String, reason: String },
     #[error("reading {path}: {source}")]
     Read {
         path: String,
@@ -2229,6 +2345,13 @@ impl Params {
     /// a division by zero three seconds later.
     fn validate(&self, path: &Path) -> Result<(), ParamsError> {
         self.safety
+            .ground_recovery
+            .validate()
+            .map_err(|reason| ParamsError::GroundRecovery {
+                path: path.display().to_string(),
+                reason,
+            })?;
+        self.safety
             .hd1910_walk
             .validate()
             .map_err(|reason| ParamsError::WalkProtection {
@@ -2342,6 +2465,73 @@ fn without_unknown_keys(text: &str) -> Option<(Result<Params, toml::de::Error>, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ground_recovery_requires_individually_verified_postures() {
+        let defaults: Params = toml::from_str("").unwrap();
+        assert!(!defaults.safety.ground_recovery.supports("prone"));
+        assert!(!defaults.safety.ground_recovery.active_balance());
+        let section = "[safety.ground_recovery]\nverified_postures = ";
+        let config: Params = toml::from_str(&format!("{section}['left_side', 'supine']")).unwrap();
+        let recovery = config.safety.ground_recovery;
+        assert!(recovery.supports("left_side") && recovery.supports("supine"));
+        assert!(!recovery.supports("right_side") && !recovery.supports("unknown"));
+        assert!(toml::from_str::<Params>(&format!("{section}['all']")).is_err());
+        let active: Params =
+            toml::from_str("[safety.ground_recovery]\nstandby = 'active_balance'").unwrap();
+        assert!(active.safety.ground_recovery.active_balance());
+        assert!(!active.safety.ground_recovery.supports("supine"));
+    }
+
+    #[test]
+    fn rest_gravity_is_scoped_to_a_measured_enabled_face() {
+        let measured = [-0.613107, -0.776095, 0.147568];
+        let mut c = GroundRecoveryParams::default();
+        c.measured_starts.insert(
+            GroundPosture::RightSide,
+            MeasuredGroundStart {
+                gravity: measured,
+                activation_ms: None,
+                require_match: false,
+            },
+        );
+        assert!(c.validate().is_ok());
+        assert_eq!(c.measured_start(measured), None);
+        c.verified_postures.insert(GroundPosture::RightSide);
+        assert_eq!(
+            c.measured_start(measured.map(|x| 0.96 * x)),
+            Some(GroundPosture::RightSide)
+        );
+        for other in [
+            [-0.30, -0.93, 0.21],
+            [-0.71, -0.69, 0.12],
+            [-1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., -1.],
+        ] {
+            assert_eq!(c.measured_start(other), None);
+        }
+        for wrong in [
+            [0., 0., 0.],
+            [0., -2., 0.],
+            [-1., 0., 0.],
+            [0., 1., 0.],
+            [f64::NAN, 0., 0.],
+        ] {
+            c.measured_starts
+                .get_mut(&GroundPosture::RightSide)
+                .unwrap()
+                .gravity = wrong;
+            assert!(c.validate().is_err());
+        }
+        let start = MeasuredGroundStart {
+            gravity: measured,
+            activation_ms: Some(999),
+            require_match: false,
+        };
+        c.measured_starts.insert(GroundPosture::RightSide, start);
+        assert!(c.validate().is_err());
+    }
+
     #[test]
     fn walk_protection_accepts_only_named_leg_limits_and_timed_tracking() {
         let config: super::Params = toml::from_str(

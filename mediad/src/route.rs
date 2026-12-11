@@ -91,7 +91,7 @@ fn permits(call: &proto::Call) -> bool {
         // e-stop and is not one. The `control` channel is reliable and ordered, and the deadman
         // already stops the robot when intents stop arriving — so a stop here does what the button
         // says. It is still not a physical e-stop, and the UI should not imply it is.
-        RobotStop | RobotPark | RobotDriverSession(_) => true,
+        RobotStop | RobotPark | RobotStandUp | RobotDriverSession(_) => true,
 
         // Sit down, then power off. Same argument as `robot.init`: the peer can see the robot sit,
         // which is the condition BLE could not meet.

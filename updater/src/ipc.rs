@@ -794,6 +794,7 @@ impl Server {
             | Call::RobotPark
             | Call::RobotEnable(_)
             | Call::RobotInit
+            | Call::RobotStandUp
             | Call::RobotRelax
             | Call::RobotRebootMotors(_)
             | Call::RobotDo(_)

@@ -2736,6 +2736,7 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
             proto::Call::RobotEnable(proto::EnableParams {
                 on: !*off,
                 toggle: *toggle,
+                stand_request_id: None,
             }),
             *json,
         ),

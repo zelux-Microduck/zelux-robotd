@@ -15,8 +15,9 @@ pub fn activation_ramp_targets(
     proposed: &[f64; NUM_JOINTS],
     anchor: &[f64; NUM_JOINTS],
     elapsed: Duration,
+    duration: Duration,
 ) -> [f64; NUM_JOINTS] {
-    let alpha = (elapsed.as_secs_f64() / POLICY_ACTIVATION_RAMP.as_secs_f64()).clamp(0.0, 1.0);
+    let alpha = (elapsed.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0);
     std::array::from_fn(|i| anchor[i] + alpha * (proposed[i] - anchor[i]))
 }
 
@@ -224,17 +225,30 @@ mod tests {
     fn policy_activation_ramp_preserves_start_and_end_targets() {
         let mut proposed = DEFAULT_POSITION;
         proposed[3] = 0.287021;
-        let at_start = activation_ramp_targets(&proposed, &DEFAULT_POSITION, Duration::ZERO);
+        let at_start = activation_ramp_targets(
+            &proposed,
+            &DEFAULT_POSITION,
+            Duration::ZERO,
+            POLICY_ACTIVATION_RAMP,
+        );
         assert_eq!(at_start, DEFAULT_POSITION);
         assert!(targets_valid(&at_start, &DEFAULT_POSITION));
 
-        let after_one_tick =
-            activation_ramp_targets(&proposed, &DEFAULT_POSITION, Duration::from_millis(20));
+        let after_one_tick = activation_ramp_targets(
+            &proposed,
+            &DEFAULT_POSITION,
+            Duration::from_millis(20),
+            POLICY_ACTIVATION_RAMP,
+        );
         assert!((after_one_tick[3] - DEFAULT_POSITION[3]) < 0.25);
         assert!(targets_valid(&after_one_tick, &DEFAULT_POSITION));
 
-        let complete =
-            activation_ramp_targets(&proposed, &DEFAULT_POSITION, POLICY_ACTIVATION_RAMP);
+        let complete = activation_ramp_targets(
+            &proposed,
+            &DEFAULT_POSITION,
+            POLICY_ACTIVATION_RAMP,
+            POLICY_ACTIVATION_RAMP,
+        );
         assert_eq!(complete, proposed);
         assert!(target_violation(&proposed, &proposed).is_none());
     }

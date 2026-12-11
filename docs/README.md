@@ -84,6 +84,7 @@ thinking is not lost and does not get mistaken for a decision.
 | | |
 |---|---|
 | [`autonomous_behavior.md`](ideas/autonomous_behavior.md) | The behavior stack: what the runtime's brain has to give up, and the ideas the chorale and theremin work left behind. |
+| [HD1910 地面起身与站立待命方案](ideas/hd1910-ground-recovery.md) | Feasibility of getting up from rest on the ground and waiting for an explicit walk command. |
 
 ## Elsewhere
 

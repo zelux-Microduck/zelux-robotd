@@ -452,7 +452,7 @@ fn permits(call: &proto::Call) -> bool {
         // deadman in `robotd` already stops the robot when intents stop arriving, which is the
         // mechanism that does not depend on a phone being in range. A real e-stop is physical.
         // Reconsider deliberately if the app ever needs it, with that caveat stated in the UI.
-        RobotStop | RobotPark => false,
+        RobotStop | RobotPark | RobotStandUp => false,
 
         // High-rate telemetry. `robot.subscribe` streams state at up to the control rate; over
         // BLE that is a firehose into a 20-byte pipe, and a client would get a decimated,
@@ -802,6 +802,7 @@ mod tests {
         let call = proto::Call::RobotEnable(proto::EnableParams {
             on: false,
             toggle: true,
+            stand_request_id: None,
         });
         assert!(upstream_for(&call).is_some(), "{}", call.method());
     }
