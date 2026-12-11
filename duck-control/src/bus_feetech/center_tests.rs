@@ -150,7 +150,9 @@ fn native_receipt_matches_broadcast_counts_with_mirrored_legs_and_only_commits_o
     peer.read_exact(&mut frame).unwrap();
     assert_eq!(&frame[..3], &[0xff, 0xff, 0xfe]);
     assert_eq!(&frame[4..7], &[0x83, GOAL_POSITION_ADDR, 6]);
-    for (i, row) in frame[7..frame.len() - 1].chunks_exact(7).enumerate() {
+    let (rows, remainder) = frame[7..frame.len() - 1].as_chunks::<7>();
+    assert!(remainder.is_empty());
+    for (i, row) in rows.iter().enumerate() {
         let raw = u16::from_le_bytes([row[1], row[2]]);
         assert_eq!(row[0], bus.config.joint_ids[i]);
         assert_eq!(
