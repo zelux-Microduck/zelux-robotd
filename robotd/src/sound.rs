@@ -569,18 +569,18 @@ impl Sound {
         match AudioJob::start(
             self.socket.clone(),
             move || -> std::io::Result<(_, _, Writer)> {
-                let Some((rate, start_pcm, loop_pcm, end_pcm)) = wheee_parts(&dir) else {
+                let Some(parts) = wheee_parts(&dir) else {
                     let wav =
                         Self::pick(&dir).ok_or_else(|| std::io::Error::other("no wheee bank"))?;
                     let (rate, channels, write) = open_wav(&wav)?;
                     return Ok((rate, channels, Box::new(write)));
                 };
                 Ok((
-                    rate,
+                    parts.rate,
                     1,
                     Box::new(move |out| {
                         const CHUNK: usize = 8192;
-                        let bytes_per_sec = f64::from(rate) * 2.0;
+                        let bytes_per_sec = f64::from(parts.rate) * 2.0;
                         let t0 = Instant::now();
                         let mut sent = 0usize;
                         let mut send = |chunk: &[u8]| -> std::io::Result<()> {
@@ -591,17 +591,17 @@ impl Sound {
                             sent += chunk.len();
                             out.send(chunk)
                         };
-                        for chunk in start_pcm.chunks(CHUNK) {
+                        for chunk in parts.start.chunks(CHUNK) {
                             send(chunk)?;
                         }
                         while held.load(Ordering::Relaxed) {
-                            for chunk in loop_pcm.chunks(CHUNK) {
+                            for chunk in parts.looping.chunks(CHUNK) {
                                 send(chunk)?;
                             }
                         }
                         // Out of the loop with the stream still open: the hold decayed and
                         // `land_ride` cleared the flag without killing us. Play the ride out.
-                        for chunk in end_pcm.chunks(CHUNK) {
+                        for chunk in parts.end.chunks(CHUNK) {
                             send(chunk)?;
                         }
                         Ok(())
@@ -615,7 +615,14 @@ impl Sound {
     }
 }
 
-fn wheee_parts(dir: &Path) -> Option<(u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
+struct WheeeParts {
+    rate: u32,
+    start: Vec<u8>,
+    looping: Vec<u8>,
+    end: Vec<u8>,
+}
+
+fn wheee_parts(dir: &Path) -> Option<WheeeParts> {
     let mut letters: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| {
@@ -640,8 +647,12 @@ fn wheee_parts(dir: &Path) -> Option<(u32, Vec<u8>, Vec<u8>, Vec<u8>)> {
     let (rate, start) = seg("start")?;
     let (loop_rate, looping) = seg("loop")?;
     let (end_rate, end) = seg("end")?;
-    (rate == loop_rate && rate == end_rate && !looping.is_empty())
-        .then_some((rate, start, looping, end))
+    (rate == loop_rate && rate == end_rate && !looping.is_empty()).then_some(WheeeParts {
+        rate,
+        start,
+        looping,
+        end,
+    })
 }
 
 /// The three generated segments share the mono S16_LE format.
