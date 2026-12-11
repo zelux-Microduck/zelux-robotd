@@ -58,8 +58,13 @@ macro_rules! generate_protocol_constructor {
                 pub fn with_protocol_v1(
                     self,
                 ) -> Self {
+                    self.with_protocol_v1_rx_fifo(None)
+                }
+                pub fn with_protocol_v1_rx_fifo(
+                    self, rx_fifo_bytes: Option<std::num::NonZeroUsize>,
+                ) -> Self {
                     Self {
-                        dph: Some($crate::DynamixelProtocolHandler::v1()),
+                        dph: Some($crate::DynamixelProtocolHandler::v1_with_rx_fifo(rx_fifo_bytes)),
                         ..self
                     }
                 }

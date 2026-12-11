@@ -34,6 +34,12 @@ loop without ever being able to block it.
 Studio servo calibration is brokered through `robotd` IPC; the Device Agent must not open the
 servo UART. See the [Studio servo-session contract](servo-studio-session.md).
 
+On a Sunxi UART whose device tree reports its FIFO capacity, Feetech sync reads
+request only as many complete replies as fit in that FIFO at once. On the Zero 3W,
+three 21-byte feedback packets fit in UART0's 64 bytes. Reading all fifteen joints
+takes five groups under one transaction deadline. A missing or invalid reply
+discards the entire snapshot, including any completed groups.
+
 For native HD1910 profiles, the final position write uses the alpha MJCF joint ranges and
 the control model's mouth travel. To narrow them to the measured travel of an assembled
 robot, add a `[bus.feetech.measured_limits_deg]` table to `robotd.toml`. Each key is a logical

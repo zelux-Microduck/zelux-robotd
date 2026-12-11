@@ -23,6 +23,7 @@ enum ProtocolKind {
 pub struct DynamixelProtocolHandler {
     protocol: ProtocolKind,
     post_delay: Option<Duration>,
+    rx_fifo_bytes: Option<std::num::NonZeroUsize>,
 }
 
 impl DynamixelProtocolHandler {
@@ -47,9 +48,15 @@ impl DynamixelProtocolHandler {
     /// println!("Motor MX ID: 11 present position: {:?}", pos);
     /// ```
     pub fn v1() -> Self {
+        Self::v1_with_rx_fifo(None)
+    }
+
+    /// Limit the burst of status bytes produced by each v1 sync-read instruction.
+    pub fn v1_with_rx_fifo(rx_fifo_bytes: Option<std::num::NonZeroUsize>) -> Self {
         DynamixelProtocolHandler {
             protocol: ProtocolKind::V1(V1),
             post_delay: None,
+            rx_fifo_bytes,
         }
     }
     /// Creates a protocol v2 communication IO.
@@ -76,6 +83,7 @@ impl DynamixelProtocolHandler {
         DynamixelProtocolHandler {
             protocol: ProtocolKind::V2(V2),
             post_delay: None,
+            rx_fifo_bytes: None,
         }
     }
 
@@ -312,8 +320,8 @@ impl DynamixelProtocolHandler {
         length: u8,
     ) -> Result<Vec<Vec<u8>>> {
         match &self.protocol {
-            ProtocolKind::V1(p) => p.sync_read(serial_port, ids, addr, length),
-            ProtocolKind::V2(p) => p.sync_read(serial_port, ids, addr, length),
+            ProtocolKind::V1(p) => p.sync_read(serial_port, ids, addr, length, self.rx_fifo_bytes),
+            ProtocolKind::V2(p) => p.sync_read(serial_port, ids, addr, length, None),
         }
     }
 
@@ -417,6 +425,7 @@ trait Protocol<P: Packet> {
         ids: &[u8],
         addr: u8,
         length: u8,
+        rx_fifo_bytes: Option<std::num::NonZeroUsize>,
     ) -> Result<Vec<Vec<u8>>> {
         if P::HEADER_SIZE == 4 {
             validate_sync_request(ids, length)?;
@@ -427,11 +436,20 @@ trait Protocol<P: Packet> {
                 // allocating bytes_to_read() or sleeping/retrying a flush loop.
                 port.clear(serialport::ClearBuffer::Input)?;
                 let mut transport = DeadlinePort { port, deadline };
-                std::io::Write::write_all(
-                    &mut transport,
-                    &P::sync_read_packet(ids, addr, length).to_bytes(),
-                )?;
-                collect_v1_sync::<P, _>(&mut transport, ids, length)
+                // Each status has six framing bytes. Drain every reply before
+                // asking the next group; all groups share the original deadline.
+                let group_size = rx_fifo_bytes.map_or(ids.len(), |fifo| {
+                    (fifo.get() / (usize::from(length) + 6)).max(1)
+                });
+                let mut replies = Vec::with_capacity(ids.len());
+                for group in ids.chunks(group_size) {
+                    std::io::Write::write_all(
+                        &mut transport,
+                        &P::sync_read_packet(group, addr, length).to_bytes(),
+                    )?;
+                    replies.extend(collect_v1_sync::<P, _>(&mut transport, group, length)?);
+                }
+                Ok(replies)
             })()
             .map_err(|error| {
                 let kind = error
@@ -792,17 +810,58 @@ mod bounded_sync_tests {
             device.write_all(&frame(10, &[3])).unwrap();
             next_rx.recv().unwrap(); // Keep the PTY alive until host consumes feedback.
         });
-        assert!(V1.sync_read(&mut host, &[10], 56, 1).is_err());
+        assert!(V1.sync_read(&mut host, &[10], 56, 1, None).is_err());
         assert_eq!(host.timeout(), original);
         next_tx.send(()).unwrap();
         ready_rx.recv().unwrap();
         assert_eq!(
-            V1.sync_read(&mut host, &[10], 56, 1).unwrap(),
+            V1.sync_read(&mut host, &[10], 56, 1, None).unwrap(),
             vec![vec![3]]
         );
         assert_eq!(host.timeout(), original);
         next_tx.send(()).unwrap();
         responder.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_sized_reads_require_every_group_and_return_request_order() {
+        use std::{io::Write, sync::mpsc};
+        for corrupt_last in [false, true] {
+            let (mut host, mut device) = serialport::TTYPort::pair().unwrap();
+            host.set_timeout(Duration::from_millis(500)).unwrap();
+            device.set_timeout(Duration::from_secs(1)).unwrap();
+            let (done, wait) = mpsc::channel();
+            let responder = std::thread::spawn(move || {
+                for group in [&[10, 11, 12][..], &[13, 14]] {
+                    let mut request = vec![0; 8 + group.len()];
+                    device.read_exact(&mut request).unwrap();
+                    assert_eq!(&request[4..7], &[0x82, 56, 15]);
+                    assert_eq!(&request[7..request.len() - 1], group);
+                    for &id in group.iter().rev() {
+                        let mut bytes = frame(id, &[id; 15]);
+                        if corrupt_last && id == 13 {
+                            *bytes.last_mut().unwrap() ^= 1;
+                        }
+                        device.write_all(&bytes).unwrap();
+                    }
+                }
+                wait.recv().unwrap();
+            });
+            let handler =
+                DynamixelProtocolHandler::v1_with_rx_fifo(std::num::NonZeroUsize::new(64));
+            let result = handler.sync_read(&mut host, &[10, 11, 12, 13, 14], 56, 15);
+            if corrupt_last {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    (10..=14).map(|id| vec![id; 15]).collect::<Vec<_>>()
+                );
+            }
+            done.send(()).unwrap();
+            responder.join().unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -813,16 +872,26 @@ mod bounded_sync_tests {
         let original = Duration::from_millis(100);
         host.set_timeout(original).unwrap();
         device.set_timeout(Duration::from_secs(1)).unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
-            let mut request = [0; 10]; // FF FF FE 06 82 addr length id id crc.
+            let mut request = [0; 9]; // One ID per instruction when only one reply fits.
             device.read_exact(&mut request).unwrap();
             std::thread::sleep(Duration::from_millis(60));
             let _ = device.write_all(&frame(10, &[7]));
+            device.read_exact(&mut request).unwrap();
             std::thread::sleep(Duration::from_millis(80));
             let _ = device.write_all(&frame(11, &[8]));
+            wait.recv().unwrap();
         });
-        assert!(V1.sync_read(&mut host, &[10, 11], 56, 1).is_err());
+        let error = V1
+            .sync_read(&mut host, &[10, 11], 56, 1, std::num::NonZeroUsize::new(7))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
         assert_eq!(host.timeout(), original);
+        done.send(()).unwrap();
         responder.join().unwrap();
     }
 }

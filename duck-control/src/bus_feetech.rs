@@ -1,6 +1,6 @@
 //! The Feetech bus — STS/SMS-protocol servos (HD-1910) in place of the XL330s.
 //!
-//! The same shape as [`crate::bus`]: one `sync_read` per tick, one `sync_write` of goal
+//! The same shape as [`crate::bus`]: one complete joint snapshot per tick, one `sync_write` of goal
 //! positions, and the same startup census, register check and motor-swap path. What differs is
 //! the wire — Feetech's own framing (`FF FF id len instr … ~sum`), which `rustypot` carries as
 //! its "protocol v1" together with the STS register table — and four facts about the servo
@@ -995,9 +995,28 @@ fn open_controller(port: &str, baud: u32) -> Result<Sts3215Controller> {
             path: port.to_owned(),
             source: std::io::Error::other(e),
         })?;
+    let fifo = sunxi_rx_fifo_bytes(port);
+    if let Some(bytes) = fifo {
+        tracing::info!(
+            port,
+            rx_fifo_bytes = bytes.get(),
+            "limiting Feetech sync-read reply bursts"
+        );
+    }
     Ok(Sts3215Controller::new()
-        .with_protocol_v1()
+        .with_protocol_v1_rx_fifo(fifo)
         .with_serial_port(serial))
+}
+
+// Use the running UART's DT property, including when the configured port is a
+// udev symlink. USB adapters and UARTs without this property keep one request.
+fn sunxi_rx_fifo_bytes(port: &str) -> Option<std::num::NonZeroUsize> {
+    let tty = std::fs::canonicalize(port).ok()?;
+    let property = std::path::Path::new("/sys/class/tty")
+        .join(tty.file_name()?)
+        .join("device/of_node/sunxi,uart-fifosize");
+    let bytes = std::fs::read(property).ok()?;
+    std::num::NonZeroUsize::new(u32::from_be_bytes(bytes.try_into().ok()?) as usize)
 }
 
 /// rustypot returns a `Vec` even for a single-id read; an empty one means the servo did not
