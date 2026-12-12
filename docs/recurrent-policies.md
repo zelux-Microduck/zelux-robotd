@@ -37,6 +37,16 @@ back), explicit disable, controller reset after a pause or fall recovery, and a 
 skill restarting. Brief sensor dropouts follow the existing resume grace period.
 Command changes within an active network retain memory.
 
+During HD1910 walking, an IMU interruption pauses inference and holds the last
+confirmed joint command. Reacquisition has up to 60 ms from the first observed
+interruption and at most 100 ms from the last valid feedback used for a confirmed
+walk write. Both limits use monotonic time. Subsequent failed reads, an identity
+probe or an unconfirmed write cannot extend either limit. Fresh joint feedback and an upright IMU sample
+within this window allow the same policy to resume with zero velocity and its
+existing recurrent state. A timeout or unsafe tilt stops the walk and reports
+the reason in `robot.health.execution.fault`. Stopping, releasing torque or
+entering servo maintenance cancels the pending resume.
+
 Replacing an inactive slot preserves the active network's memory only when its ONNX file
 has the same SHA-256 digest. A changed active model starts fresh, even at the same file path.
 Use self-contained ONNX exports for this guarantee: externally referenced weight files

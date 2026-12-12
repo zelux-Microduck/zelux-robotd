@@ -1,6 +1,6 @@
 //! Conservative bench-trial gates. Not a stability or current-limit guarantee.
 use duck_control::{DEFAULT_POSITION, NUM_JOINTS, Sensors};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "walk_guard.rs"]
 mod walk_guard;
@@ -8,6 +8,78 @@ pub use walk_guard::{WalkFrame, WalkGuard, WalkLimits, WalkTrace};
 
 /// Bring policy output in over the same two-second scale as the verified home ramp.
 pub const POLICY_ACTIVATION_RAMP: Duration = Duration::from_secs(2);
+
+/// Only a walk that has actually written targets may bridge a missed IMU sample.
+#[derive(Default)]
+pub enum WalkFeedback {
+    #[default]
+    Inactive,
+    Tracking(Instant),
+    Waiting {
+        deadline: Instant,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackStep {
+    Normal,
+    Hold,
+    Resume,
+    Stop(&'static str),
+}
+
+impl FeedbackStep {
+    /// The balance-to-walk handoff stays valid while inference is paused for IMU feedback.
+    pub fn preserves_drive(self, previously_driving: bool) -> bool {
+        previously_driving || matches!(self, Self::Hold | Self::Resume)
+    }
+}
+
+impl WalkFeedback {
+    // A blocking B1 read can consume a full tick before its failure is observable.
+    const REACQUIRE_WINDOW: Duration = Duration::from_millis(60);
+    const MAX_FEEDBACK_AGE: Duration = Duration::from_millis(100);
+
+    pub fn check(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        imu_ready: bool,
+        fresh: Option<&Sensors>,
+        fallen: bool,
+        tilt_z: f64,
+    ) -> FeedbackStep {
+        if !enabled {
+            *self = Self::Inactive;
+        }
+        let deadline = match *self {
+            Self::Inactive => return FeedbackStep::Normal,
+            // Joint-only read failures retain the ordinary bounded bus coast.
+            Self::Tracking(_) if imu_ready => return FeedbackStep::Normal,
+            Self::Tracking(last_good) => {
+                (now + Self::REACQUIRE_WINDOW).min(last_good + Self::MAX_FEEDBACK_AGE)
+            }
+            Self::Waiting { deadline } => deadline,
+        };
+        let fault = if now > deadline {
+            "walk IMU feedback timed out"
+        } else if fallen {
+            "walk IMU recovered outside upright range"
+        } else if let Some(sample) = fresh.filter(|_| imu_ready) {
+            let [x, y, z] = sample.imu.gravity;
+            if z <= tilt_z * x.hypot(y).hypot(z) {
+                // Only a confirmed walk write can renew the window, even on resume.
+                return FeedbackStep::Resume;
+            }
+            "walk IMU recovered outside upright range"
+        } else {
+            *self = Self::Waiting { deadline };
+            return FeedbackStep::Hold;
+        };
+        *self = Self::Inactive;
+        FeedbackStep::Stop(fault)
+    }
+}
 
 /// Blend the first policy targets from the already-issued hold pose over a bounded interval.
 /// Finite-value checks still run on the resulting targets.
@@ -134,6 +206,171 @@ impl BatteryGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_bridges_one_or_two_missed_imu_reads_from_a_confirmed_write() {
+        let upright = Sensors::default();
+        for misses in 1..=2 {
+            let start = Instant::now();
+            let mut feedback = WalkFeedback::Tracking(start);
+            let at = |tick: u64| start + Duration::from_millis(tick * 20);
+            for tick in 1..=misses {
+                let step = feedback.check(at(tick), true, false, Some(&upright), false, -0.9);
+                assert_eq!(step, FeedbackStep::Hold);
+                assert!(step.preserves_drive(tick == 1));
+            }
+            let step = feedback.check(at(misses + 1), true, true, Some(&upright), false, -0.9);
+            assert_eq!(step, FeedbackStep::Resume);
+            assert!(
+                step.preserves_drive(false),
+                "the paused tick did not run inference"
+            );
+            // A ready sample without a confirmed write must not extend the deadline.
+            assert_eq!(
+                feedback.check(at(5), true, true, Some(&upright), false, -0.9),
+                FeedbackStep::Stop("walk IMU feedback timed out")
+            );
+        }
+    }
+
+    #[test]
+    fn walk_gap_needs_current_joints_and_imu_before_the_monotonic_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut feedback = WalkFeedback::Tracking(start);
+        let upright = Sensors::default();
+        assert_eq!(
+            feedback.check(at(13), true, false, None, false, -0.9),
+            FeedbackStep::Hold
+        );
+        assert_eq!(
+            feedback.check(at(41), true, true, None, false, -0.9),
+            FeedbackStep::Hold
+        );
+        assert_eq!(
+            feedback.check(at(74), true, true, Some(&upright), false, -0.9),
+            FeedbackStep::Stop("walk IMU feedback timed out")
+        );
+        assert_eq!(
+            feedback.check(at(82), true, true, Some(&upright), false, -0.9),
+            FeedbackStep::Normal
+        );
+        assert!(!FeedbackStep::Normal.preserves_drive(false));
+        let mut joint_only = WalkFeedback::Tracking(start);
+        assert_eq!(
+            joint_only.check(at(20), true, true, None, false, -0.9),
+            FeedbackStep::Normal
+        );
+        let mut outage = WalkFeedback::Tracking(start);
+        assert_eq!(
+            outage.check(at(101), true, false, Some(&upright), false, -0.9),
+            FeedbackStep::Stop("walk IMU feedback timed out")
+        );
+    }
+
+    #[test]
+    fn b1_timeout_and_identity_probe_can_resume_on_the_next_advancing_sample() {
+        use duck_control::imu_dxl::{Frame, ImuDxl};
+        use duck_control::io::IoError;
+
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let identity = |_, _, _| Ok(vec![6, 4, 0x4d, 0x44, 0]);
+        let frame = |seq| {
+            let mut bytes = [0; 15];
+            bytes[12] = seq;
+            Frame::feetech(&bytes)
+        };
+        let mut b1 = ImuDxl::b1([1.0, 0.0, 0.0, 0.0], Duration::from_millis(100)).unwrap();
+        assert!(!b1.prepare_feetech(t, identity));
+        assert!(b1.prepare_feetech(at(20), |_, _, _| panic!("unexpected probe")));
+        b1.observe(frame(1), at(20));
+        assert!(b1.sample(at(20)).ready);
+        let mut walk = WalkFeedback::Tracking(at(20));
+        let mut joints = Sensors::default();
+        // Orange Pi arrival intervals, rounded: 48 ms to the failed read, then
+        // another 8 ms to identity. Inject an advancing sample at +63 ms.
+        b1.observe(Err(IoError::Simulated), at(68));
+        assert_eq!(
+            walk.check(
+                at(68),
+                true,
+                b1.sample(at(68)).ready,
+                Some(&joints),
+                false,
+                -0.9
+            ),
+            FeedbackStep::Hold
+        );
+        assert!(!b1.prepare_feetech(at(76), identity));
+        assert_eq!(
+            walk.check(
+                at(76),
+                true,
+                b1.sample(at(76)).ready,
+                Some(&joints),
+                false,
+                -0.9
+            ),
+            FeedbackStep::Hold
+        );
+        assert!(b1.prepare_feetech(at(83), |_, _, _| panic!("unexpected probe")));
+        b1.observe(frame(2), at(83));
+        let sample = b1.sample(at(83));
+        joints.imu = sample.data;
+        assert_eq!(
+            walk.check(at(83), true, sample.ready, Some(&joints), false, -0.9),
+            FeedbackStep::Resume
+        );
+    }
+
+    #[test]
+    fn delayed_first_failure_cannot_restart_the_absolute_feedback_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (ms, expected) in [
+            (100, FeedbackStep::Resume),
+            (101, FeedbackStep::Stop("walk IMU feedback timed out")),
+        ] {
+            let mut walk = WalkFeedback::Tracking(start);
+            for t in [55, 72, 92] {
+                assert_eq!(
+                    walk.check(at(t), true, false, None, false, -0.9),
+                    FeedbackStep::Hold
+                );
+            }
+            assert_eq!(
+                walk.check(at(ms), true, true, Some(&Sensors::default()), false, -0.9),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn walk_gap_rejects_tilt_before_the_fall_debounce_and_honors_latched_fall() {
+        for (gravity, fallen) in [([1.0, 0.0, 0.0], false), ([0.0, 0.0, -1.0], true)] {
+            let mut sample = Sensors::default();
+            sample.imu.gravity = gravity;
+            let start = Instant::now();
+            let mut feedback = WalkFeedback::Tracking(start);
+            assert_eq!(
+                feedback.check(start, true, false, None, false, -0.9),
+                FeedbackStep::Hold
+            );
+            assert_eq!(
+                feedback.check(
+                    start + Duration::from_millis(20),
+                    true,
+                    true,
+                    Some(&sample),
+                    fallen,
+                    -0.9
+                ),
+                FeedbackStep::Stop("walk IMU recovered outside upright range")
+            );
+        }
+    }
+
     #[test]
     fn tracking_preserves_joint_order_and_error_sign() {
         let targets = std::array::from_fn(|i| i as f64 * 0.1);

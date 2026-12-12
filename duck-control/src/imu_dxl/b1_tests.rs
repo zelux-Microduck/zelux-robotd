@@ -115,9 +115,15 @@ fn expired_feedback_and_lost_transactions_require_reidentification() {
     assert!(sample.ready);
     assert!((sample.data.gyro[2] - 10f64.to_radians()).abs() < 1e-10);
     assert!(!data_tick(&mut imu, later + TICK * 2, Err(IoError::Simulated)).ready);
-    assert!(!imu.prepare_feetech(later + TICK * 3, |_, _, _| panic!(
-        "read error must clear the cached identity and honor the retry interval"
-    )));
+    probe(&mut imu, later + TICK * 3, Ok(FT6.to_vec()));
+    assert!(!imu.sample(later + TICK * 3).ready);
+    assert!(!data_tick(&mut imu, later + TICK * 4, frame(164, 2)).ready);
+    let restored = data_tick(&mut imu, later + TICK * 5, frame(100, 3));
+    assert!(restored.ready);
+    assert!((restored.data.gyro[2] - 1.75f64.to_radians()).abs() < 1e-10);
+    assert!(!data_tick(&mut imu, later + TICK * 6, Err(IoError::Simulated)).ready);
+    probe(&mut imu, later + TICK * 7, Err(IoError::Simulated));
+    assert!(!imu.prepare_feetech(later + TICK * 8, |_, _, _| panic!("early identity retry")));
 }
 
 #[test]

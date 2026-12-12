@@ -55,6 +55,7 @@ use tokio::net::{UnixListener, UnixStream};
 use control::{Controller, Driving, SkillTuning, Tuning};
 use intents::Intents;
 use params::{Mode, Params, Slot};
+use trial_safety::{FeedbackStep, WalkFeedback};
 
 /// What to do when the shutdown sequence completes. Injected so the tests can observe the
 /// call instead of powering off the machine running them.
@@ -2088,6 +2089,7 @@ async fn control_loop<T: RobotIo>(
     let mut recovery_request_id = 0;
     let mut recovery_feedback = None;
     let mut balance_drive = false;
+    let mut walk_feedback = WalkFeedback::Inactive;
     let mut trial_fault: Option<String> = None;
     let mut trial_homed = false;
     let mut trial_home_samples = 0u32;
@@ -2466,8 +2468,32 @@ async fn control_loop<T: RobotIo>(
         state.fallen.store(safety.fallen(), Ordering::Relaxed);
 
         let mut snapshot = intents.snapshot();
-        if !snapshot.enabled || !was_driving || maintenance_at_tick_start {
+        let imu_current = safety.imu_ready() && safety.imu_stale().run == 0;
+        let was_waiting_for_imu = matches!(walk_feedback, WalkFeedback::Waiting { .. });
+        let feedback_at = Instant::now();
+        let feedback_step = walk_feedback.check(
+            feedback_at,
+            snapshot.enabled && !maintenance_at_tick_start,
+            imu_current,
+            fresh.as_ref(),
+            safety.fallen(),
+            params
+                .safety
+                .limp_fall_tilt_z
+                .min(params.safety.fall_gravity_z),
+        );
+        if !snapshot.enabled
+            || !feedback_step.preserves_drive(was_driving)
+            || maintenance_at_tick_start
+        {
             balance_drive = false;
+        }
+        gate_walk_feedback(feedback_step, &intents, &mut snapshot, &mut twist_ema);
+        if let FeedbackStep::Stop(reason) = feedback_step {
+            balance_drive = false;
+            trial_homed = false;
+            trial_fault = Some(reason.into());
+            tracing::warn!(reason, "walking stopped after IMU interruption");
         }
         if trial && snapshot.enabled {
             if !bringup.trial_runtime_ready(trial_homed || balance_drive) {
@@ -3505,6 +3531,7 @@ async fn control_loop<T: RobotIo>(
             && !in_limp_fall
             && sensors.is_some()
             && imu_warm
+            && feedback_step != FeedbackStep::Hold
             && !powered_off;
 
         if driving && !was_driving {
@@ -3538,7 +3565,7 @@ async fn control_loop<T: RobotIo>(
         if trial && !driving && !snapshot.enabled {
             trial_activation = None;
         }
-        if was_driving && !driving {
+        if !driving && (was_driving || (was_waiting_for_imu && !snapshot.enabled)) {
             stopped_driving_at = Some(tick_start);
             if !snapshot.enabled && !recovery_was_active {
                 // Even a brief explicit disable ends the recurrent episode. The resume
@@ -3558,14 +3585,17 @@ async fn control_loop<T: RobotIo>(
                     DEFAULT_POSITION
                 };
             } else if !recovery_was_active {
-                // Any other stop — IMU cooling, a blind bus, the armed fall gate — freezes
-                // where the robot *is*, from the last sample that arrived. Captured once,
-                // not re-read each tick, or the hold target would sag under gravity.
+                // A short walk IMU gap holds the last issued goal. Other interruptions hold
+                // measured positions. Capture once so load cannot ratchet the hold downward.
                 //
                 // Deliberately not gated on a sample arriving this tick: the stop that
                 // matters most is the one caused by a read failing, and requiring a reading
                 // then is requiring the thing that just failed.
-                hold = coast.known_positions(hold);
+                hold = if feedback_step == FeedbackStep::Hold {
+                    last_issued.unwrap_or_else(|| coast.known_positions(hold))
+                } else {
+                    coast.known_positions(hold)
+                };
             }
         }
         was_driving = driving;
@@ -3931,6 +3961,17 @@ async fn control_loop<T: RobotIo>(
         }
 
         let walking = trial && driving && policy_label == "walk";
+        let holding_walk = feedback_step == FeedbackStep::Hold
+            && snapshot.enabled
+            && bringup == Bringup::Ready
+            && !in_limp_fall
+            && !powered_off
+            && !recovery_was_active;
+        if holding_walk {
+            targets = hold;
+        } else if !walking {
+            walk_feedback = WalkFeedback::Inactive;
+        }
         // Keep a pause due to bad sensor data in the trace, but preserve the last
         // recording when the operator stops, relaxes, or starts another skill.
         recording_walk = walking
@@ -3939,7 +3980,9 @@ async fn control_loop<T: RobotIo>(
                 && !driving
                 && bringup == Bringup::Ready
                 && !in_limp_fall);
-        if !walking {
+        if holding_walk {
+            walk_guard.interrupt_tracking();
+        } else if !walking {
             walk_guard.reset();
         }
         let t_ns = tick_start
@@ -4150,6 +4193,15 @@ async fn control_loop<T: RobotIo>(
                                 }
                                 last_issued = Some(receipt.positions);
                                 trial_previous_target = receipt.positions;
+                                if walking
+                                    && !recovery_was_active
+                                    && intents.enabled()
+                                    && trial_fault.is_none()
+                                    && fresh.is_some()
+                                    && imu_current
+                                {
+                                    walk_feedback = WalkFeedback::Tracking(feedback_at);
+                                }
                                 if let Some(frame) = walk_frame.as_mut() {
                                     frame.issued = Some(receipt.positions);
                                     frame.clamps_total = Some(receipt.clamps_total);
@@ -4167,6 +4219,7 @@ async fn control_loop<T: RobotIo>(
                                     );
                                 }
                                 last_issued = None;
+                                walk_feedback = WalkFeedback::Inactive;
                                 walk_guard.interrupt_tracking();
                             }
                         }
@@ -4195,6 +4248,7 @@ async fn control_loop<T: RobotIo>(
 
         if maintenance_was_active || maintenance_command_executed || maintenance_before_intents {
             walk_guard.reset();
+            walk_feedback = WalkFeedback::Inactive;
             last_issued = None;
             recording_walk = false;
         } else if let Some(frame) = walk_frame {
@@ -4423,6 +4477,24 @@ impl Coast {
 /// 20 ms bus hiccup it is itself the discontinuity the reset exists to prevent.
 fn reset_on_resume(stopped_at: Option<Instant>, now: Instant) -> bool {
     stopped_at.is_none_or(|since| now.duration_since(since) >= RESET_AFTER_PAUSE)
+}
+
+fn gate_walk_feedback(
+    step: FeedbackStep,
+    intents: &Intents,
+    snapshot: &mut intents::Snapshot,
+    twist_ema: &mut [f64; 3],
+) {
+    if step != FeedbackStep::Normal {
+        // Also discard the smoothing tail and the command that was snapshotted this tick.
+        intents.stop();
+        snapshot.command.twist = [0.0; 3];
+        *twist_ema = [0.0; 3];
+    }
+    if matches!(step, FeedbackStep::Stop(_)) {
+        intents.set_enabled(false);
+        snapshot.enabled = false;
+    }
 }
 
 fn hd1910_walk_limits(config: &params::WalkProtection) -> trial_safety::WalkLimits {
@@ -9764,6 +9836,83 @@ mod tests {
         // A sample arriving clears the coast, so the next drop gets the full allowance.
         assert_eq!(coast.sample(Some(walking)), Some(walking));
         assert_eq!(coast.sample(None), Some(walking));
+    }
+
+    #[test]
+    fn walk_imu_gap_keeps_the_active_balance_handoff_and_resumes_at_zero_speed() {
+        use duck_control::Sensors;
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let mut balance_drive = true;
+        let mut driving = true;
+        let mut ema = [0.1; 3];
+        let upright = Sensors::default();
+        let start = Instant::now();
+        let mut feedback = WalkFeedback::Tracking(start);
+        // No HOME authorization after active-balance handoff. Include a second independent gap.
+        for (tick, ready) in [false, true, true, false, false, true]
+            .into_iter()
+            .enumerate()
+        {
+            let now = start + Duration::from_millis((tick as u64 + 1) * 20);
+            intents.set_twist([0.2; 3]);
+            let mut snapshot = intents.snapshot();
+            let step = feedback.check(now, snapshot.enabled, ready, Some(&upright), false, -0.9);
+            balance_drive &= step.preserves_drive(driving);
+            gate_walk_feedback(step, &intents, &mut snapshot, &mut ema);
+            assert!(snapshot.enabled && Bringup::Ready.trial_runtime_ready(balance_drive));
+            if step != FeedbackStep::Normal {
+                assert_eq!(snapshot.command.twist, [0.0; 3]);
+                assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
+                assert_eq!(ema, [0.0; 3]);
+            }
+            driving = step != FeedbackStep::Hold;
+            assert_eq!(driving, ready);
+            if driving {
+                feedback = WalkFeedback::Tracking(now);
+            }
+        }
+    }
+
+    #[test]
+    fn park_relax_or_maintenance_during_imu_hold_cannot_resume_the_walk() {
+        use duck_control::Sensors;
+        for op in ["park", "relax", "maintenance", "disable"] {
+            let intents = Intents::new();
+            intents.set_enabled(true);
+            let mut feedback = WalkFeedback::Tracking(Instant::now());
+            assert_eq!(
+                feedback.check(Instant::now(), true, false, None, false, -0.9),
+                FeedbackStep::Hold
+            );
+            match op {
+                "park" => assert!(intents.request_park()),
+                "relax" => intents.request_relax(),
+                "disable" => intents.set_enabled(false),
+                _ => {}
+            }
+            let step = feedback.check(
+                Instant::now(),
+                intents.enabled() && op != "maintenance",
+                true,
+                Some(&Sensors::default()),
+                false,
+                -0.9,
+            );
+            assert!(!step.preserves_drive(false), "{op}");
+            assert!(matches!(feedback, WalkFeedback::Inactive));
+        }
+        let intents = Intents::new();
+        intents.set_enabled(true);
+        let mut snapshot = intents.snapshot();
+        let mut ema = [0.1; 3];
+        gate_walk_feedback(
+            FeedbackStep::Stop("walk IMU feedback timed out"),
+            &intents,
+            &mut snapshot,
+            &mut ema,
+        );
+        assert!(!snapshot.enabled && !intents.enabled());
     }
 
     /// The other half of the same jerk: coming back from a one-tick interruption must not

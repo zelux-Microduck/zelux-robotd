@@ -224,6 +224,12 @@ impl ImuDxl {
             self.last_sequence = Some(sequence);
         }
         self.last_advance = Some(now);
+        // An advancing, decoded frame completes identification. A later lost transaction
+        // can request identity on the very next tick. Failed probes and probes that never
+        // yielded a fresh sample still back off, including after a frozen counter.
+        if let GyroScale::B1 { last_probe, .. } = &mut self.gyro {
+            *last_probe = None;
+        }
         self.sample.data = data;
         self.sample.ready = true;
         self.sample.stale.run = 0;
