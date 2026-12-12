@@ -754,6 +754,9 @@ struct RobotState {
     /// client can act on neither: the answer to both is "wait, or press Start". The journal
     /// distinguishes them.
     homed: AtomicBool,
+    /// Whether the control loop can consume robot.do on the current drive. An active
+    /// balance handoff can qualify a drive without confirming the static HOME pose.
+    skills_ready: AtomicBool,
 
     /// The duck is parked in its seat, latched there by `sit_toggle`.
     ///
@@ -882,6 +885,7 @@ impl RobotState {
             fallen: AtomicBool::new(false),
             moving: AtomicBool::new(false),
             homed: AtomicBool::new(false),
+            skills_ready: AtomicBool::new(false),
             sitting: AtomicBool::new(false),
             period_us: params.period().as_micros() as u64,
             min_achieved_hz: params.update_gate.min_achieved_hz,
@@ -1641,8 +1645,8 @@ enum Bringup {
 impl Bringup {
     /// Runtime readiness is independent of gravity: skills intentionally tip the body.
     /// Upright admission is checked when enabling, not on every running tick.
-    fn trial_runtime_ready(self, homed: bool) -> bool {
-        self == Self::Ready && homed
+    fn ready_to_drive(self, home_ready: bool, balance_handoff: bool) -> bool {
+        self == Self::Ready && (home_ready || balance_handoff)
     }
 
     /// The interpolated target for this tick, or `None` once the ramp is done.
@@ -2496,7 +2500,7 @@ async fn control_loop<T: RobotIo>(
             tracing::warn!(reason, "walking stopped after IMU interruption");
         }
         if trial && snapshot.enabled {
-            if !bringup.trial_runtime_ready(trial_homed || balance_drive) {
+            if !bringup.ready_to_drive(trial_homed, balance_drive) {
                 intents.set_enabled(false);
                 snapshot.enabled = false;
                 trial_fault = Some("initialize to home before enabling".into());
@@ -2666,12 +2670,17 @@ async fn control_loop<T: RobotIo>(
 
         // One-shot skill requests, taken once per tick like the power request. They need a
         // driving robot — the prototype's buttons likewise did nothing until the policy ran.
+        let skills_ready = snapshot.enabled
+            && bringup.ready_to_drive(!trial || trial_homed, balance_drive)
+            && (!trial || (fresh.is_some() && imu_current))
+            && !maintenance_at_tick_start
+            && shutdown_sit.is_none()
+            && controller.is_some();
+        state.skills_ready.store(skills_ready, Ordering::Release);
         let requests = intents.take_skills();
         if requests.any() {
             match controller.as_mut() {
-                Some(controller)
-                    if snapshot.enabled && bringup == Bringup::Ready && shutdown_sit.is_none() =>
-                {
+                Some(controller) if skills_ready => {
                     let outcome = |what: &str, result: Result<(), &'static str>| match result {
                         Ok(()) => tracing::warn!(skill = what, "skill started"),
                         Err(reason) => tracing::warn!(skill = what, reason, "skill refused"),
@@ -4174,6 +4183,7 @@ async fn control_loop<T: RobotIo>(
                                             // Input stays gated through inference, guard checks and the servo write.
                                             intents.stop();
                                             intents.clear_driver_pose();
+                                            state.skills_ready.store(true, Ordering::Release);
                                             intents.set_enabled(true);
                                             balance_drive =
                                                 params.safety.ground_recovery.active_balance();
@@ -6930,9 +6940,9 @@ fn dispatch_with_peer(
                 // and no `enable`, so naming a command here would be naming one that does not
                 // exist.
                 proto::IntentResult::refused("the policy is not driving — press Start on the pad")
-            } else if !state.homed.load(Ordering::Relaxed) {
+            } else if !state.skills_ready.load(Ordering::Acquire) {
                 proto::IntentResult::refused(
-                    "the robot is still going to its home pose; try again in a moment",
+                    "the driving policy is not ready for skills; wait for drive readiness and fresh feedback",
                 )
             } else if queue_skill(state, intents, &p.skill) {
                 proto::IntentResult::accepted()
@@ -7727,15 +7737,16 @@ mod tests {
         );
         for fallen in [false, true] {
             state.fallen.store(fallen, Ordering::Relaxed);
-            assert!(Bringup::Ready.trial_runtime_ready(true));
-            assert!(!Bringup::Ready.trial_runtime_ready(false));
-            assert!(!Bringup::Limp.trial_runtime_ready(true));
+            assert!(Bringup::Ready.ready_to_drive(true, false));
+            assert!(Bringup::Ready.ready_to_drive(false, true));
+            assert!(!Bringup::Ready.ready_to_drive(false, false));
+            assert!(!Bringup::Limp.ready_to_drive(true, false));
             assert!(
                 !Bringup::Homing {
                     from: [0.0; NUM_JOINTS],
                     since: Instant::now(),
                 }
-                .trial_runtime_ready(true)
+                .ready_to_drive(false, true)
             );
         }
     }
@@ -9237,9 +9248,10 @@ mod tests {
         let s = state(); // default params: every walk-mode skill configured
         let intents = Intents::new();
         let id = || proto::Id::Number(1);
-        // A skill needs the policy driving, which is the pad's Start and the home ramp done.
+        // Driving through a confirmed balance handoff leaves static HOME false.
         intents.set_enabled(true);
-        s.homed.store(true, Ordering::Relaxed);
+        assert!(!s.homed.load(Ordering::Acquire));
+        s.skills_ready.store(true, Ordering::Release);
 
         let accepted: proto::IntentResult = dispatch(
             &s,
@@ -9255,6 +9267,28 @@ mod tests {
         assert!(
             intents.take_skills().ground_pick,
             "the request must be queued"
+        );
+        let roll: proto::IntentResult = dispatch(
+            &s,
+            &intents,
+            id(),
+            &proto::Call::RobotDo(proto::DoParams {
+                skill: "roulade".into(),
+            }),
+        )
+        .result_as()
+        .unwrap();
+        assert!(roll.accepted);
+        let roll_index = s
+            .policies
+            .load()
+            .skills
+            .iter()
+            .position(|name| name == "roulade")
+            .unwrap();
+        assert_eq!(
+            intents.take_skills().requested().collect::<Vec<_>>(),
+            vec![roll_index]
         );
 
         // A skill switched off with the `"none"` sentinel is a robot without it; asking must
@@ -9274,7 +9308,7 @@ mod tests {
             false,
             false,
         );
-        unconfigured.homed.store(true, Ordering::Relaxed);
+        unconfigured.skills_ready.store(true, Ordering::Release);
         let refused: proto::IntentResult = dispatch(
             &unconfigured,
             &intents,
@@ -9860,7 +9894,7 @@ mod tests {
             let step = feedback.check(now, snapshot.enabled, ready, Some(&upright), false, -0.9);
             balance_drive &= step.preserves_drive(driving);
             gate_walk_feedback(step, &intents, &mut snapshot, &mut ema);
-            assert!(snapshot.enabled && Bringup::Ready.trial_runtime_ready(balance_drive));
+            assert!(snapshot.enabled && Bringup::Ready.ready_to_drive(false, balance_drive));
             if step != FeedbackStep::Normal {
                 assert_eq!(snapshot.command.twist, [0.0; 3]);
                 assert_eq!(intents.snapshot().command.twist, [0.0; 3]);
@@ -11055,8 +11089,7 @@ mod tests {
 
     /// **A skill asked for while the policy is not driving is refused, not accepted.**
     ///
-    /// The loop drops a skill request unless `enabled` and homed, and said so only in the
-    /// journal — so the answer to a client was "accepted" followed by a robot that did nothing.
+    /// The loop consumes a skill request only after the driving policy is ready.
     /// That is the same silence that made a policy load look broken earlier, and it is worth a
     /// sentence rather than a log line nobody is tailing.
     ///
@@ -11114,7 +11147,7 @@ mod tests {
         .unwrap();
 
         assert!(!result.accepted);
-        assert!(result.reason.unwrap().contains("home pose"));
+        assert!(result.reason.unwrap().contains("wait for drive readiness"));
     }
 
     /// **A reload picks up a skill added since startup.**
@@ -11233,13 +11266,9 @@ mod tests {
         assert!(intents.take_policy_change().is_some());
     }
 
-    /// `homed` rides the read a client already makes, and it has to *move* — a field that is
-    /// always false is as useless as no field, because the thing a caller wants to know is when it
-    /// stopped being false. A client that installs a policy triggers a reload, the reload sends
-    /// the robot home, and the `robot.do` that follows is refused by its own previous call; this
-    /// is what it waits on instead.
+    /// A client waiting for an explicit home ramp can read its completion through robot.policies.
     #[test]
-    fn robot_policies_publishes_the_flag_robot_do_refuses_on() {
+    fn robot_policies_publishes_home_and_seated_state() {
         let s = RobotState::new(
             &Params::default(),
             std::path::Path::new("/test/robotd.toml"),

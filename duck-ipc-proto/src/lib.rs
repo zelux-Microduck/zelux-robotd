@@ -2461,16 +2461,8 @@ pub struct PoliciesResult {
     pub skills: Vec<String>,
     /// Whether the robot has reached its home pose, or `None` from a robot too old to say.
     ///
-    /// **A skill is refused while this is false, and the refusal expires on its own.** That makes
-    /// it unlike every other reason `robot.do` says no: "press Start on the pad" is true until a
-    /// human acts, "no skill named …" is true until the config changes, and this one is true for
-    /// about a second. A client cannot tell them apart from `accepted: false` and a sentence, and
-    /// a client that just installed a policy is the one most likely to meet it — `robot.setSkill`
-    /// triggers a reload, a reload sends the robot home, and the `robot.do` that follows is
-    /// refused because of the call before it.
-    ///
-    /// Published here rather than on the 50 Hz stream for the reason `skills` is: it answers a
-    /// question asked once, on the read a client already makes.
+    /// A client can poll this flag after requesting HOME. A confirmed active-balance
+    /// handoff also allows skills while driving, even when this flag remains false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub homed: Option<bool>,
 
